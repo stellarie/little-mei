@@ -12,6 +12,7 @@ Working rules for all contributors and agents operating in `little-mei`.
   - Preallocate scratch buffers; never allocate per-token in the decode hot loop; never materialize full dense attention score matrices in RAM.
   - Keep crate dependencies minimal so builds stay fast and the static binary stays small.
 - **One Active Cartridge in RAM**: Only one `.mei` cartridge may be resident in RAM at a time; swap specialists on `<|call:name|>` boundaries via lifetime-safe `mmap`.
+- **`little-vk` Issues (Fail Fast & Hand Off)**: If any bug, missing shader/op, or driver/build issue is hit in `little-vk`, surface it immediately (exact error, failing op/shape, and root cause) instead of working around it silently, and suggest starting a dedicated session in `little-vk` with a ready-to-paste prompt.
 
 ## 2. Living Docs & Progress Hygiene
 
