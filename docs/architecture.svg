@@ -1,0 +1,154 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="700" viewBox="0 0 1160 700" role="img" aria-label="little-mei architecture diagram">
+  <defs>
+    <filter id="shadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#3d2f4a" flood-opacity="0.06"/>
+    </filter>
+    <marker id="arr-violet" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#8b6fd6"/>
+    </marker>
+    <marker id="arr-pink" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#e0679a"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d9a126"/>
+    </marker>
+    <style>
+      .sans { font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; fill: #3d2f4a; }
+      .muted { font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; fill: #6d5c7d; }
+      .mono { font-family: "Cascadia Code", "Consolas", "SFMono-Regular", Menlo, monospace; fill: #3d2f4a; }
+      .title { font-size: 22px; font-weight: 700; letter-spacing: -0.2px; }
+      .subtitle { font-size: 13px; font-weight: 400; }
+      .sec-label { font-size: 11px; font-weight: 700; letter-spacing: 0.6px; }
+      .card-title { font-size: 15.5px; font-weight: 700; }
+      .card-sub { font-size: 12.2px; font-weight: 500; }
+      .card-code { font-size: 10.6px; font-weight: 500; fill: #6d5c7d; }
+      .art-title { font-size: 13px; font-weight: 700; }
+      .art-sub { font-size: 11px; font-weight: 400; fill: #6d5c7d; }
+      .badge-txt { font-size: 10.5px; font-weight: 600; }
+      .edge-lbl { font-size: 10.5px; font-weight: 600; }
+      .legend-txt { font-size: 11.4px; font-weight: 500; fill: #5b4b6b; }
+    </style>
+  </defs>
+
+  <!-- Canvas & outer frame -->
+  <rect x="0" y="0" width="1160" height="700" fill="#fffdfe"/>
+  <rect x="16" y="14" width="1128" height="672" rx="20" fill="#fffdfe" stroke="#8b6fd6" stroke-width="1.8" stroke-opacity="0.55" stroke-dasharray="8 5"/>
+
+  <!-- Header -->
+  <text x="580" y="50" text-anchor="middle" class="sans title">little-mei Architecture</text>
+  <text x="580" y="72" text-anchor="middle" class="muted subtitle">Modular sub-100 MB ternary specialist runtime with swappable .mei cartridges on little-gemm</text>
+  <rect x="928" y="28" width="198" height="24" rx="12" fill="#f4f0fd" stroke="#8b6fd6" stroke-width="1.2" stroke-opacity="0.6"/>
+  <text x="1027" y="43.8" text-anchor="middle" class="sans badge-txt" style="fill:#6c52b8;">&lt;= 100 MB RSS · zero Python</text>
+
+  <!-- Tier 1: C Orchestrator -->
+  <text x="60" y="102" class="sans sec-label" style="fill:#8b6fd6;">HOST RUNTIME &amp; ROUTER</text>
+  <rect x="60" y="112" width="1040" height="92" rx="16" fill="#f4f0fd" stroke="#8b6fd6" stroke-width="2" filter="url(#shadow)"/>
+  <text x="80" y="144" class="mono card-title">C Orchestrator (little-mei)</text>
+  <rect x="954" y="126" width="126" height="22" rx="11" fill="#e6defa"/>
+  <text x="1017" y="140.8" text-anchor="middle" class="sans badge-txt" style="fill:#6c52b8;">single C binary</text>
+  <text x="80" y="169" class="sans card-sub">Multi-turn loop · &lt;|call:name|&gt; router · preallocated scratch · streaming attention</text>
+  <text x="80" y="191" class="mono card-code">deterministic memory footprint · zero Python runtime · direct C ABI</text>
+
+  <!-- Connectors: Orchestrator <-> Resident RAM -->
+  <line x1="200" y1="207" x2="200" y2="265" stroke="#8b6fd6" stroke-width="2" marker-start="url(#arr-violet)" marker-end="url(#arr-violet)"/>
+  <rect x="140" y="225" width="120" height="22" rx="11" fill="#f4f0fd" stroke="#8b6fd6" stroke-width="1.2" stroke-opacity="0.7"/>
+  <text x="200" y="239.8" text-anchor="middle" class="sans edge-lbl" style="fill:#6c52b8;">KV &amp; state sync</text>
+
+  <line x1="580" y1="207" x2="580" y2="265" stroke="#8b6fd6" stroke-width="2" marker-start="url(#arr-violet)" marker-end="url(#arr-violet)"/>
+  <rect x="514" y="225" width="132" height="22" rx="11" fill="#f4f0fd" stroke="#8b6fd6" stroke-width="1.2" stroke-opacity="0.7"/>
+  <text x="580" y="239.8" text-anchor="middle" class="sans edge-lbl" style="fill:#6c52b8;">route / token reply</text>
+
+  <line x1="960" y1="207" x2="960" y2="265" stroke="#e0679a" stroke-width="2" marker-start="url(#arr-pink)" marker-end="url(#arr-pink)"/>
+  <rect x="896" y="225" width="128" height="22" rx="11" fill="#fdf2f7" stroke="#e0679a" stroke-width="1.2" stroke-opacity="0.7"/>
+  <text x="960" y="239.8" text-anchor="middle" class="sans edge-lbl" style="fill:#c0467a;">GEMV dispatch</text>
+
+  <!-- Tier 2: Resident RAM Container -->
+  <rect x="60" y="268" width="1040" height="168" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="80" y="294" class="sans sec-label" style="fill:#c0467a;">&lt;= 100 MB RESIDENT RAM</text>
+  <rect x="862" y="278" width="218" height="22" rx="11" fill="#fadce9"/>
+  <text x="971" y="292.8" text-anchor="middle" class="sans badge-txt" style="fill:#c0467a;">strict RSS cap · 1 active cartridge</text>
+
+  <!-- Inner RAM Card 1: L1 Circular KV -->
+  <rect x="80" y="310" width="238" height="108" rx="14" fill="#fffdfe" stroke="#e0679a" stroke-width="1.6"/>
+  <text x="96" y="338" class="sans card-title" style="font-size:14.5px;">L1 Circular KV</text>
+  <text x="96" y="364" class="sans card-sub" style="font-size:11.8px;">2K ctx · FP16 MQA</text>
+  <text x="96" y="388" class="mono card-code">7-14 MB resident</text>
+
+  <!-- Inner RAM Card 2: L2 Summary State -->
+  <rect x="334" y="310" width="238" height="108" rx="14" fill="#fffdfe" stroke="#e0679a" stroke-width="1.6"/>
+  <text x="350" y="338" class="sans card-title" style="font-size:14.5px;">L2 Summary State</text>
+  <text x="350" y="364" class="sans card-sub" style="font-size:11.8px;">Rolling turn context</text>
+  <text x="350" y="388" class="mono card-code">&lt;= 1 MB bounded</text>
+
+  <!-- Inner RAM Card 3: Active .mei Cartridge -->
+  <rect x="588" y="310" width="238" height="108" rx="14" fill="#fffdfe" stroke="#e0679a" stroke-width="1.6"/>
+  <text x="604" y="338" class="sans card-title" style="font-size:14.5px;">Active .mei Cartridge</text>
+  <text x="604" y="364" class="sans card-sub" style="font-size:11.8px;">mmap'd specialist weights</text>
+  <text x="604" y="388" class="mono card-code">10-59 MB · 1 at a time</text>
+
+  <!-- Inner RAM Card 4: little-gemm C Kernels -->
+  <rect x="842" y="310" width="238" height="108" rx="14" fill="#fffdfe" stroke="#e0679a" stroke-width="1.6"/>
+  <text x="858" y="338" class="mono card-title" style="font-size:14.2px;">little-gemm C Kernels</text>
+  <text x="858" y="364" class="sans card-sub" style="font-size:11.8px;">t2 2.125 bpw · q8 8.5 bpw</text>
+  <text x="858" y="388" class="mono card-code">AVX2 · FMA · F16C</text>
+
+  <!-- Connectors: On-disk Cartridges <-> Active .mei Cartridge (mmap bus) -->
+  <line x1="158" y1="482" x2="791" y2="482" stroke="#d9a126" stroke-width="2" stroke-dasharray="6 4"/>
+  <line x1="158" y1="482" x2="158" y2="521" stroke="#d9a126" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-amber)"/>
+  <line x1="369" y1="482" x2="369" y2="521" stroke="#d9a126" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-amber)"/>
+  <line x1="580" y1="482" x2="580" y2="521" stroke="#d9a126" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-amber)"/>
+  <line x1="791" y1="482" x2="791" y2="521" stroke="#d9a126" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-amber)"/>
+  <line x1="707" y1="439" x2="707" y2="482" stroke="#d9a126" stroke-width="2" stroke-dasharray="6 4" marker-start="url(#arr-amber)"/>
+  <rect x="635" y="451" width="144" height="22" rx="11" fill="#fef9ec" stroke="#e8b84a" stroke-width="1.2" stroke-opacity="0.8"/>
+  <text x="707" y="465.8" text-anchor="middle" class="sans edge-lbl" style="fill:#9c6d0d;">mmap swap (1 active)</text>
+
+  <!-- Connector: Tools & L3 Memory <-> Resident RAM -->
+  <line x1="1002" y1="439" x2="1002" y2="521" stroke="#d9a126" stroke-width="2" stroke-dasharray="6 4" marker-start="url(#arr-amber)" marker-end="url(#arr-amber)"/>
+  <rect x="954" y="468" width="96" height="22" rx="11" fill="#fef9ec" stroke="#e8b84a" stroke-width="1.2" stroke-opacity="0.8"/>
+  <text x="1002" y="482.8" text-anchor="middle" class="sans edge-lbl" style="fill:#9c6d0d;">read / write</text>
+
+  <!-- Tier 3: On-disk .mei Cartridges & L3 Store -->
+  <text x="60" y="512" class="sans sec-label" style="fill:#b98316;">ON-DISK .MEI CARTRIDGES &amp; L3 STORE</text>
+
+  <!-- Cartridge 1: chat.mei -->
+  <rect x="60" y="524" width="196" height="96" rx="16" fill="#fef9ec" stroke="#e8b84a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="158" y="553" text-anchor="middle" class="mono art-title">chat.mei</text>
+  <text x="158" y="577" text-anchor="middle" class="sans art-sub">Front-door &amp; routing</text>
+  <text x="158" y="597" text-anchor="middle" class="mono art-sub">2K English trie</text>
+
+  <!-- Cartridge 2: math.mei -->
+  <rect x="271" y="524" width="196" height="96" rx="16" fill="#fef9ec" stroke="#e8b84a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="369" y="553" text-anchor="middle" class="mono art-title">math.mei</text>
+  <text x="369" y="577" text-anchor="middle" class="sans art-sub">Arithmetic &amp; proofs</text>
+  <text x="369" y="597" text-anchor="middle" class="mono art-sub">digit-aligned</text>
+
+  <!-- Cartridge 3: code.mei -->
+  <rect x="482" y="524" width="196" height="96" rx="16" fill="#fef9ec" stroke="#e8b84a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="580" y="553" text-anchor="middle" class="mono art-title">code.mei</text>
+  <text x="580" y="577" text-anchor="middle" class="sans art-sub">Code &amp; tests</text>
+  <text x="580" y="597" text-anchor="middle" class="mono art-sub">syntax/indent trie</text>
+
+  <!-- Cartridge 4: arch.mei -->
+  <rect x="693" y="524" width="196" height="96" rx="16" fill="#fef9ec" stroke="#e8b84a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="791" y="553" text-anchor="middle" class="mono art-title">arch.mei</text>
+  <text x="791" y="577" text-anchor="middle" class="sans art-sub">Design &amp; specs</text>
+  <text x="791" y="597" text-anchor="middle" class="mono art-sub">system trie</text>
+
+  <!-- Store 5: Tools & L3 Memory -->
+  <rect x="904" y="524" width="196" height="96" rx="16" fill="#fef9ec" stroke="#e8b84a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="1002" y="553" text-anchor="middle" class="sans art-title">Tools &amp; L3 Memory</text>
+  <text x="1002" y="577" text-anchor="middle" class="mono art-sub">calc, ast-index</text>
+  <text x="1002" y="597" text-anchor="middle" class="sans art-sub">project facts</text>
+
+  <!-- Legend -->
+  <rect x="86" y="649" width="16" height="14" rx="4" fill="#f4f0fd" stroke="#8b6fd6" stroke-width="1.6"/>
+  <text x="110" y="660" class="sans legend-txt">Host orchestrator</text>
+  <rect x="246" y="649" width="16" height="14" rx="4" fill="#fdf2f7" stroke="#e0679a" stroke-width="1.6"/>
+  <text x="270" y="660" class="sans legend-txt">Resident RAM &amp; kernels</text>
+  <rect x="448" y="649" width="16" height="14" rx="4" fill="#fef9ec" stroke="#e8b84a" stroke-width="1.6"/>
+  <text x="472" y="660" class="sans legend-txt">On-disk .mei / L3 store</text>
+  <line x1="646" y1="656" x2="672" y2="656" stroke="#8b6fd6" stroke-width="2"/>
+  <text x="680" y="660" class="sans legend-txt">Request / reply</text>
+  <line x1="812" y1="656" x2="838" y2="656" stroke="#d9a126" stroke-width="2" stroke-dasharray="5 3"/>
+  <text x="846" y="660" class="sans legend-txt">mmap swap / file I/O</text>
+</svg>
