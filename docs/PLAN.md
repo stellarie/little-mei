@@ -280,12 +280,14 @@ Because MQA uses only `1` KV head (`head_dim = 64`), `K` and `V` projections are
 | **Stage D** | Verified distillation | Fine-tune on verified specialist traces and routing dialogues with assistant/routing-only loss masking. |
 | **Stage E** *(optional)* | JEPA cosine predictor | Optional latent-space cosine prediction head for planning stability; **defer MTP and VICReg** unless representation collapse is directly measured. |
 
-### 7.3 Consumer 8 GB VRAM Fit (`little-vk`)
+### 7.3 Sub-1 GB VRAM & <= 100 MB Host RAM Training Target (`little-vk`)
 
-To train the `212.36M` target on an 8 GB consumer GPU via `little-vk`:
+Ambitious native training target: **`<= 1 GB` device VRAM** and **`<= 100 MB` host RSS** (zero Python/PyTorch bureaucracy).
 
-- **Slim optimizer state**: 8-bit or 1-moment `DeviceAdamW` state instead of full FP32 2-moment AdamW.
-- **Activation checkpointing**: Recompute activations per core loop iteration rather than storing all `14–26` effective layers in VRAM.
+- **Host RAM (`<= 100 MB`)**: Stream `mmap`'d packed binary shards through a fixed staging ring buffer (`<= 16–32 MB`); no full-dataset host copies.
+- **`18.75M` POC (`~200–305 MB` VRAM)**: Fits `<= 1 GB` easily with FP32 weights (`75 MB`) + grads (`75 MB`) + slim 8-bit/1-moment optimizer (`19–75 MB`) + checkpointed microbatch-1 activations (`30–80 MB`).
+- **`60M–90M` Specialists (`~400–650 MB` VRAM)**: FP16 master weights + FP16 grads + 8-bit/1-moment optimizer + per-loop activation checkpointing fits `<= 1 GB` directly.
+- **`212.36M` Target (`<= 1 GB` VRAM)**: Requires either (a) **fused in-place FP16 weights + 8-bit 1-moment optimizer + rematerialized activations** (`~787–950 MB`, tight) or (b) **block-streaming updates** (only 1 physical block's `26.15M` master/grad/optimizer state resident in VRAM at a time, `~150–250 MB`), with `little-vk` kernel support.
 - **Shared-weight reuse**: Core block weights are stored once on device and bound across loop iterations without duplication.
 
 ---
