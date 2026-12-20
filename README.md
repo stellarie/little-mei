@@ -9,6 +9,7 @@
 </div>
 
 > Architecture and design prototype. No runnable binary or training code is committed yet.
+> Read the full master architecture & engineering specification in **[docs/PLAN.md](docs/PLAN.md)**.
 
 ## What is this?
 
@@ -16,10 +17,10 @@
 
 It combines two parts:
 
-- **Native C orchestrator (`little-mei`).** Runs one `mmap`-mapped `.mei` cartridge at a time under a hard `<= 100 MB` resident RAM ceiling using `little-gemm` (`t2`/`q8`) kernels.
+- **Rust orchestrator + C/SPIR-V kernels (`little-mei`).** Runs one `mmap`-mapped `.mei` cartridge at a time under a hard `<= 100 MB` resident RAM ceiling using `little-gemm` (`t2`/`q8`) C kernels for inference and `little-vk` (Vulkan 1.3 SPIR-V) for zero-Python training.
 - **Swappable `.mei` specialist cartridges.** Independent domain models (`chat.mei`, `math.mei`, `code.mei`, `arch.mei`) with per-specialist 2,048-token compact tries, routed over `<|call:name|>` tags.
 
-You chat with `chat.mei` as the front door, and the C orchestrator swaps in specialist cartridges or deterministic tools on demand ♡
+You chat with `chat.mei` as the front door, and the Rust orchestrator swaps in specialist cartridges or deterministic tools on demand ♡
 
 <p align="center"><img src="docs/architecture.png" alt="Architecture of little-mei showing the native C orchestrator at the top, a 100 MB resident RAM box containing L1 circular KV, L2 summary state, one active mmap-mapped .mei cartridge, and little-gemm C kernels in the middle, and on-disk specialist cartridges chat.mei, math.mei, code.mei, arch.mei, plus tools and L3 external memory at the bottom." width="860"></p>
 
@@ -38,7 +39,7 @@ Each `.mei` cartridge pairs a compact 2,048-token longest-match trie (`<= 512 Ki
 | FP32 RMSNorm gains (`27.6K` params) | `0.11 MB` | `0.11 MB` | `2` per block + final + `loop_norm` |
 | Compact 2K trie tokenizer | `0.52 MB` | `0.52 MB` | Exact byte fallback |
 | L1 FP16 circular MQA KV (`W=2048`) | `7.34 MB` | `13.63 MB` | `1` KV head, `head_dim=64` |
-| RoPE, scratch, L2/L3, C runtime est. | `16.20 MB` | `16.20 MB` | Preallocated native C buffers |
+| RoPE, scratch, L2/L3, Rust/C runtime est. | `16.20 MB` | `16.20 MB` | Preallocated native buffers |
 | **Estimated peak RSS** | **~83.08 MB** | **~89.37 MB** | Strict `<= 100,000,000 B` ceiling |
 
 ## Validation ladder (´ ˘ `)
@@ -47,7 +48,7 @@ Each `.mei` cartridge pairs a compact 2,048-token longest-match trie (`<= 512 Ki
 |---|---|---|
 | `P0` | Compact 2K trie tokenizer | Exact byte round-trip, `<= 4 MB` combined, `>= 2.0 B/token` on target domain |
 | `P1–P3` | `18.75M` POC (`dense -> loops -> t2 QAT`) | Loops beat 1-loop baseline; `<= 10%` relative bpb regression on QAT |
-| `P4–P5` | Native C runtime + synthetic `212M` RSS | `>= 98%` argmax parity; Windows `PeakWorkingSetSize <= 90 MB` |
+| `P4–P5` | Rust + `little-gemm` runtime + synthetic `212M` RSS | `>= 98%` argmax parity; Windows `PeakWorkingSetSize <= 90 MB` |
 | `P6–P9` | Verified distillation, O(1) context, `212M` trial | Held-out test gains, flat RSS over `100K` tokens, verified consumer VRAM fit |
 
 ## License

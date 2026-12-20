@@ -38,16 +38,16 @@
   <text x="580" y="50" text-anchor="middle" class="sans title">little-mei Architecture</text>
   <text x="580" y="72" text-anchor="middle" class="muted subtitle">Modular sub-100 MB ternary specialist runtime with swappable .mei cartridges on little-gemm</text>
   <rect x="928" y="28" width="198" height="24" rx="12" fill="#f4f0fd" stroke="#8b6fd6" stroke-width="1.2" stroke-opacity="0.6"/>
-  <text x="1027" y="43.8" text-anchor="middle" class="sans badge-txt" style="fill:#6c52b8;">&lt;= 100 MB RSS · zero Python</text>
+  <text x="1027" y="43.8" text-anchor="middle" class="sans badge-txt" style="fill:#6c52b8;">&lt;= 100 MB RSS · Rust + C</text>
 
-  <!-- Tier 1: C Orchestrator -->
+  <!-- Tier 1: Rust Orchestrator -->
   <text x="60" y="102" class="sans sec-label" style="fill:#8b6fd6;">HOST RUNTIME &amp; ROUTER</text>
   <rect x="60" y="112" width="1040" height="92" rx="16" fill="#f4f0fd" stroke="#8b6fd6" stroke-width="2" filter="url(#shadow)"/>
-  <text x="80" y="144" class="mono card-title">C Orchestrator (little-mei)</text>
+  <text x="80" y="144" class="mono card-title">Rust Orchestrator (little-mei)</text>
   <rect x="954" y="126" width="126" height="22" rx="11" fill="#e6defa"/>
-  <text x="1017" y="140.8" text-anchor="middle" class="sans badge-txt" style="fill:#6c52b8;">single C binary</text>
+  <text x="1017" y="140.8" text-anchor="middle" class="sans badge-txt" style="fill:#6c52b8;">single Rust binary</text>
   <text x="80" y="169" class="sans card-sub">Multi-turn loop · &lt;|call:name|&gt; router · preallocated scratch · streaming attention</text>
-  <text x="80" y="191" class="mono card-code">deterministic memory footprint · zero Python runtime · direct C ABI</text>
+  <text x="80" y="191" class="mono card-code">memory-safe mmap · zero Python runtime · extern "C" FFI</text>
 
   <!-- Connectors: Orchestrator <-> Resident RAM -->
   <line x1="200" y1="207" x2="200" y2="265" stroke="#8b6fd6" stroke-width="2" marker-start="url(#arr-violet)" marker-end="url(#arr-violet)"/>

@@ -114,32 +114,32 @@
   <!-- Bottom Half: OFFLINE STAGED TRAINING & EXPORT -->
   <text x="60" y="416" class="sans sec-label" style="fill:#b98316;">OFFLINE STAGED TRAINING &amp; EXPORT</text>
 
-  <!-- Stage 1: Verified Data + Teacher Distillation -->
+  <!-- Stage 1: Verified Data + Fast Distill -->
   <rect x="60" y="432" width="184" height="122" rx="16" fill="#fef9ec" stroke="#e8b84a" stroke-width="2" filter="url(#shadow)"/>
   <text x="152" y="466" text-anchor="middle" class="sans card-title">Verified Data +</text>
-  <text x="152" y="486" text-anchor="middle" class="sans card-title">Teacher Distillation</text>
-  <text x="152" y="514" text-anchor="middle" class="sans card-code">curated domain corpora</text>
-  <text x="152" y="532" text-anchor="middle" class="sans card-code">&amp; verified reasoning traces</text>
+  <text x="152" y="486" text-anchor="middle" class="sans card-title">Fast Distill</text>
+  <text x="152" y="514" text-anchor="middle" class="sans card-code">Rust generators &amp; verifiers</text>
+  <text x="152" y="532" text-anchor="middle" class="sans card-code">Momo seeds · packed shards</text>
 
   <!-- Arrow S1 -> S2 -->
   <line x1="246" y1="493" x2="270" y2="493" stroke="#d9a126" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arr-amber)"/>
 
-  <!-- Stage 2: Staged Trainer -->
+  <!-- Stage 2: Rust + little-vk Trainer -->
   <rect x="274" y="432" width="184" height="122" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
-  <text x="366" y="466" text-anchor="middle" class="sans card-title">Staged Trainer</text>
-  <text x="366" y="494" text-anchor="middle" class="mono card-sub" style="font-size:11px;">PyTorch 18.75M -&gt;</text>
-  <text x="366" y="514" text-anchor="middle" class="mono card-sub" style="font-size:11px;">C + little-vk QAT</text>
-  <text x="366" y="536" text-anchor="middle" class="sans card-code">consumer-GPU budget</text>
+  <text x="366" y="466" text-anchor="middle" class="sans card-title">Rust + little-vk</text>
+  <text x="366" y="486" text-anchor="middle" class="sans card-title">Trainer</text>
+  <text x="366" y="514" text-anchor="middle" class="sans card-code">zero Python · slim optimizer</text>
+  <text x="366" y="532" text-anchor="middle" class="sans card-code">static Vulkan buffers · FFI</text>
 
   <!-- Arrow S2 -> S3 -->
   <line x1="460" y1="493" x2="484" y2="493" stroke="#e0679a" stroke-width="2" marker-end="url(#arr-pink)"/>
 
-  <!-- Stage 3: Dense -> Loops -> t2 QAT + q8 Head -->
+  <!-- Stage 3: Progressive QAT -->
   <rect x="488" y="432" width="184" height="122" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
   <text x="580" y="466" text-anchor="middle" class="sans card-title">Progressive QAT</text>
   <text x="580" y="494" text-anchor="middle" class="mono card-sub" style="font-size:11px;">Dense -&gt; Loops -&gt;</text>
-  <text x="580" y="514" text-anchor="middle" class="mono card-sub" style="font-size:11px;">t2 QAT + q8 Head</text>
-  <text x="580" y="536" text-anchor="middle" class="sans card-code">staged quantization</text>
+  <text x="580" y="514" text-anchor="middle" class="mono card-sub" style="font-size:11px;">t2 QAT + q8</text>
+  <text x="580" y="536" text-anchor="middle" class="sans card-code">curriculum + loss masking</text>
 
   <!-- Arrow S3 -> S4 -->
   <line x1="674" y1="493" x2="698" y2="493" stroke="#d9a126" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arr-amber)"/>
