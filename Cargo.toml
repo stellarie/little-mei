@@ -4,6 +4,8 @@ members = [
     "crates/mei-core",
     "crates/mei-gguf",
     "crates/mei-distill",
+    "crates/mei-runtime",
+    "crates/mei-train",
 ]
 
 [profile.release]

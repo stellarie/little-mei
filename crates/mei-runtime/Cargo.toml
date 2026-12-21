@@ -1,0 +1,9 @@
+[package]
+name = "mei-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-copy MEI1 looped t2+q8 runtime over little_gemm (CPU) and little-vk (Vulkan)"
+
+[dependencies]
+mei-core = { path = "../mei-core" }
+little-vk = { path = "../../../little-infer/vulkan" }

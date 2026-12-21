@@ -1,0 +1,9 @@
+[package]
+name = "mei-train"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-Python native Rust + little-vk looped t2 QAT trainer for little-mei"
+
+[dependencies]
+mei-core = { path = "../mei-core" }
+little-vk = { path = "../../../little-infer/vulkan" }
