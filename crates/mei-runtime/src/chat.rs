@@ -205,6 +205,8 @@ pub struct ChatTurnResult {
     pub text: String,
     pub tokens_generated: usize,
     pub swaps: usize,
+    pub prefill_ms: f64,
+    pub decode_tok_per_sec: f64,
     pub elapsed_secs: f64,
     pub tok_per_sec: f64,
     pub peak_rss_bytes: u64,
@@ -402,7 +404,9 @@ impl<'a> ChatSession<'a> {
         prompt_u16.push(TOK_ASSISTANT);
 
         let prompt_u32: Vec<u32> = prompt_u16.iter().map(|&t| t as u32).collect();
+        let t_prefill = Instant::now();
         let _ = self.rt.prefill(&prompt_u32);
+        let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let mut out_tokens: Vec<u16> = Vec::new();
         let mut cur_tok = sample_token(
             self.rt.last_logits(),
@@ -414,6 +418,7 @@ impl<'a> ChatSession<'a> {
         let mut generated = 0usize;
         let mut swaps = 0usize;
         let mut next = [0u32; 1];
+        let t_decode = Instant::now();
 
         while generated < max_tokens {
             if cur_tok == TOK_END || cur_tok == TOK_EOS {
@@ -480,6 +485,13 @@ impl<'a> ChatSession<'a> {
             );
         }
 
+        let decode_secs = t_decode.elapsed().as_secs_f64();
+        let decode_tok_per_sec = if generated > 0 {
+            generated as f64 / decode_secs.max(1e-6)
+        } else {
+            0.0
+        };
+
         // Feed TOK_END into KV cache so the next turn sees exact `<|assistant|>...<|end|><|user|>` alignment
         self.rt.decode_step(&[TOK_END as u32], &mut next);
 
@@ -491,6 +503,8 @@ impl<'a> ChatSession<'a> {
             text: self.trie.decode_to_string(&out_tokens),
             tokens_generated: generated,
             swaps,
+            prefill_ms,
+            decode_tok_per_sec,
             elapsed_secs: elapsed,
             tok_per_sec: tps,
             peak_rss_bytes: rss.peak_working_set_bytes,
@@ -627,10 +641,11 @@ pub fn run_chat_cli(args: &[String]) -> Result<(), String> {
         let res = session.run_turn(&prompt, max_tokens)?;
         println!("assistant> {}", res.text);
         println!(
-            "[chat] tokens={} | swaps={} | {:.1} tok/s | PeakWorkingSetSize={:.2} MiB",
+            "[chat] tokens={} | prefill={:.1}ms | decode={:.1} tok/s | swaps={} | PeakWorkingSetSize={:.2} MiB",
             res.tokens_generated,
+            res.prefill_ms,
+            res.decode_tok_per_sec,
             res.swaps,
-            res.tok_per_sec,
             res.peak_rss_bytes as f64 / (1024.0 * 1024.0)
         );
         return Ok(());
@@ -652,10 +667,11 @@ pub fn run_chat_cli(args: &[String]) -> Result<(), String> {
         writeln!(stdout, "assistant> {}", res.text).map_err(|e| e.to_string())?;
         writeln!(
             stdout,
-            "[chat] tokens={} | swaps={} | {:.1} tok/s | PeakWorkingSetSize={:.2} MiB",
+            "[chat] tokens={} | prefill={:.1}ms | decode={:.1} tok/s | swaps={} | PeakWorkingSetSize={:.2} MiB",
             res.tokens_generated,
+            res.prefill_ms,
+            res.decode_tok_per_sec,
             res.swaps,
-            res.tok_per_sec,
             res.peak_rss_bytes as f64 / (1024.0 * 1024.0)
         )
         .map_err(|e| e.to_string())?;

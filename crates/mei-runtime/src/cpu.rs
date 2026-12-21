@@ -339,6 +339,12 @@ impl<'a> CpuRuntime<'a> {
             let out_b = &mut self.scratch.attn_out[b * d..(b + 1) * d];
             out_b.fill(0.0);
 
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            let use_avx2 =
+                head_dim == 64 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            let use_avx2 = false;
+
             for h_idx in 0..n_heads {
                 let kv_h = h_idx * n_kv_heads / n_heads;
                 let q_head = &q_b[h_idx * head_dim..(h_idx + 1) * head_dim];
@@ -348,10 +354,15 @@ impl<'a> CpuRuntime<'a> {
                     let idx = self.kv.slot_index(eff_idx, b, slot);
                     let ks = self.kv.k_s[idx];
                     let k_base = idx * kv_dim + kv_h * head_dim;
-                    let mut dot = 0.0f32;
-                    for j in 0..head_dim {
-                        dot += q_head[j] * (self.kv.k_q[k_base + j] as f32);
-                    }
+                    let dot = if use_avx2 {
+                        dot_f32_i8_64(q_head, &self.kv.k_q[k_base..k_base + 64])
+                    } else {
+                        let mut d_acc = 0.0f32;
+                        for j in 0..head_dim {
+                            d_acc += q_head[j] * (self.kv.k_q[k_base + j] as f32);
+                        }
+                        d_acc
+                    };
                     let s = dot * ks * inv_sqrt_hd;
                     self.scratch.scores[t] = s;
                     if s > max_s {
@@ -372,8 +383,12 @@ impl<'a> CpuRuntime<'a> {
                     let idx = self.kv.slot_index(eff_idx, b, slot);
                     let pv = p * self.kv.v_s[idx];
                     let v_base = idx * kv_dim + kv_h * head_dim;
-                    for j in 0..head_dim {
-                        out_head[j] += pv * (self.kv.v_q[v_base + j] as f32);
+                    if use_avx2 {
+                        axpy_f32_i8_64(out_head, pv, &self.kv.v_q[v_base..v_base + 64]);
+                    } else {
+                        for j in 0..head_dim {
+                            out_head[j] += pv * (self.kv.v_q[v_base + j] as f32);
+                        }
                     }
                 }
             }
@@ -569,5 +584,145 @@ impl<'a> CpuRuntime<'a> {
     /// Returns the logits slice (`len == vocab`) from the most recent `decode_step` / `prefill` for stream 0.
     pub fn last_logits(&self) -> &[f32] {
         &self.scratch.logits[..self.scratch.vocab]
+    }
+}
+
+/// Computes `sum_{j=0..64} q[j] * (k[j] as f32)` using AVX2+FMA when available, with scalar fallback.
+#[inline]
+pub(crate) fn dot_f32_i8_64(q: &[f32], k: &[i8]) -> f32 {
+    debug_assert!(q.len() >= 64 && k.len() >= 64);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: CPU feature check passed and slices have at least 64 elements.
+            return unsafe { dot_f32_i8_64_avx2(q.as_ptr(), k.as_ptr()) };
+        }
+    }
+    let mut dot = 0.0f32;
+    for j in 0..64 {
+        dot += q[j] * (k[j] as f32);
+    }
+    dot
+}
+
+/// Computes `out[j] += pv * (v[j] as f32)` for `j in 0..64` using AVX2+FMA when available, with scalar fallback.
+#[inline]
+pub(crate) fn axpy_f32_i8_64(out: &mut [f32], pv: f32, v: &[i8]) {
+    debug_assert!(out.len() >= 64 && v.len() >= 64);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: CPU feature check passed and slices have at least 64 elements.
+            unsafe { axpy_f32_i8_64_avx2(out.as_mut_ptr(), pv, v.as_ptr()) };
+            return;
+        }
+    }
+    for j in 0..64 {
+        out[j] += pv * (v[j] as f32);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_i8_64_avx2(q: *const f32, k: *const i8) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+
+    let k0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(k as *const __m128i)));
+    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(q), k0, acc0);
+
+    let k1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(k.add(8) as *const __m128i)));
+    acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(q.add(8)), k1, acc1);
+
+    let k2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(k.add(16) as *const __m128i)));
+    acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(q.add(16)), k2, acc2);
+
+    let k3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(k.add(24) as *const __m128i)));
+    acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(q.add(24)), k3, acc3);
+
+    let k4 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(k.add(32) as *const __m128i)));
+    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(q.add(32)), k4, acc0);
+
+    let k5 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(k.add(40) as *const __m128i)));
+    acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(q.add(40)), k5, acc1);
+
+    let k6 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(k.add(48) as *const __m128i)));
+    acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(q.add(48)), k6, acc2);
+
+    let k7 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(k.add(56) as *const __m128i)));
+    acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(q.add(56)), k7, acc3);
+
+    let sum = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+    let hi = _mm256_extractf128_ps(sum, 1);
+    let lo = _mm256_castps256_ps128(sum);
+    let s4 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(s4);
+    let s2 = _mm_add_ps(s4, shuf);
+    let shuf2 = _mm_movehl_ps(shuf, s2);
+    let s1 = _mm_add_ss(s2, shuf2);
+    _mm_cvtss_f32(s1)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_f32_i8_64_avx2(out: *mut f32, pv: f32, v: *const i8) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let vpv = _mm256_set1_ps(pv);
+    let mut i = 0usize;
+    while i < 64 {
+        let vv = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+            v.add(i) as *const __m128i,
+        )));
+        let vo = _mm256_loadu_ps(out.add(i));
+        _mm256_storeu_ps(out.add(i), _mm256_fmadd_ps(vpv, vv, vo));
+        i += 8;
+    }
+}
+
+#[cfg(test)]
+mod simd_tests {
+    use super::*;
+
+    #[test]
+    fn test_dot_and_axpy_f32_i8_64_matches_scalar() {
+        let mut q = [0.0f32; 64];
+        let mut k = [0i8; 64];
+        let mut out_simd = [0.0f32; 64];
+        let mut out_scalar = [0.0f32; 64];
+        for i in 0..64 {
+            q[i] = ((i as f32) - 31.5) * 0.125;
+            k[i] = ((i as i32 * 5 - 120) % 127) as i8;
+            out_simd[i] = (i as f32) * 0.05;
+            out_scalar[i] = out_simd[i];
+        }
+        let expected_dot: f32 = (0..64).map(|i| q[i] * (k[i] as f32)).sum();
+        let got_dot = dot_f32_i8_64(&q, &k);
+        assert!(
+            (got_dot - expected_dot).abs() < 1e-3,
+            "dot mismatch: got {got_dot}, expected {expected_dot}"
+        );
+
+        let pv = 0.375f32;
+        axpy_f32_i8_64(&mut out_simd, pv, &k);
+        for i in 0..64 {
+            out_scalar[i] += pv * (k[i] as f32);
+            assert!(
+                (out_simd[i] - out_scalar[i]).abs() < 1e-4,
+                "axpy mismatch at {i}: got {}, expected {}",
+                out_simd[i],
+                out_scalar[i]
+            );
+        }
     }
 }
