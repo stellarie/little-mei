@@ -103,7 +103,8 @@ pub fn ggml_type_layout(t: u32) -> (u64, u64) {
         34 => (256, 54),    // TQ1_0 (~1.6875 bpw)
         35 => (256, 66),    // TQ2_0 (~2.0625 bpw)
         39 => (32, 17),     // MXFP4
-        // PrismML PQ2_0 ternary/2-bit variants (often custom ID >= 40)
+        40 => (128, 34),    // PQ2_0 / Q2_0 (g128 ternary: 32B packed 2-bit + 2B FP16 scale)
+        // Unknown ternary/2-bit fallback
         _ => (256, 68),     // Conservative ~2.125 bpw estimate for unknown ternary/2-bit
     }
 }
@@ -181,6 +182,42 @@ pub struct GgufSummary {
     pub little_gemm_total_bytes: u64,
     pub kv_fp16_c2048_bytes: u64,
     pub kv_fp16_c65536_bytes: u64,
+}
+
+/// A single `little_gemm` `t2` ternary block (128 weights):
+/// - `packed`: 32 bytes in interleaved layout where weight `j + 32*s` (code `0,1,2` for `-1,0,+1`)
+///   lives in `packed[j]` at bit shift `2*s`.
+/// - `scale_f16`: IEEE-754 binary16 block scale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GemmT2Block {
+    pub packed: [u8; 32],
+    pub scale_f16: u16,
+}
+
+/// Repacks a `g128` `PQ2_0` / `Q2_0` ternary block (32 bytes sequential 2-bit codes + 2-byte LE FP16 scale)
+/// into `little_gemm` `t2` 32-byte interleaved format + FP16 scale.
+///
+/// Sequential 2-bit codes use `0 => -1`, `1 => 0`, `2 => +1` (reserved code `3` is mapped to `1` / zero).
+pub fn repack_pq2_to_gemm_t2(pq2_block: &[u8; 34]) -> GemmT2Block {
+    let mut packed = [0u8; 32];
+    for idx in 0..128 {
+        let raw_code = (pq2_block[idx / 4] >> ((idx % 4) * 2)) & 0x03;
+        let code = if raw_code == 3 { 1 } else { raw_code };
+        let j = idx % 32;
+        let s = idx / 32;
+        packed[j] |= code << (2 * s);
+    }
+    let scale_f16 = u16::from_le_bytes([pq2_block[32], pq2_block[33]]);
+    GemmT2Block { packed, scale_f16 }
+}
+
+/// Unpacks a single ternary weight (`-1`, `0`, or `+1`) at index `0..128` from a `GemmT2Block`.
+pub fn unpack_gemm_t2_weight(block: &GemmT2Block, idx: usize) -> i8 {
+    debug_assert!(idx < 128);
+    let j = idx % 32;
+    let s = idx / 32;
+    let code = (block.packed[j] >> (2 * s)) & 0x03;
+    (code as i8) - 1
 }
 
 fn read_u8<R: Read>(r: &mut R) -> io::Result<u8> {
@@ -582,5 +619,33 @@ mod tests {
         assert_eq!(summary.backbone_params, 2048 * 2048);
         assert_eq!(summary.norm_params, 2048);
         assert!(summary.to_json_line().starts_with("[mei-gguf] {"));
+    }
+
+    #[test]
+    fn recognizes_pq2_0_layout_and_repacks_to_gemm_t2() {
+        assert_eq!(ggml_type_name(40), "PQ2_0");
+        assert_eq!(ggml_type_layout(40), (128, 34));
+
+        // Build a deterministic g128 PQ2_0 block: codes cycle 0 (-1), 1 (0), 2 (+1), 3 (reserved -> 0)
+        let mut pq2 = [0u8; 34];
+        let mut expected = [0i8; 128];
+        for idx in 0..128 {
+            let raw_code = (idx % 4) as u8;
+            pq2[idx / 4] |= raw_code << ((idx % 4) * 2);
+            expected[idx] = match raw_code {
+                0 => -1,
+                1 | 3 => 0,
+                2 => 1,
+                _ => unreachable!(),
+            };
+        }
+        let scale_bits: u16 = 0x3C00; // 1.0 in FP16
+        pq2[32..34].copy_from_slice(&scale_bits.to_le_bytes());
+
+        let t2 = repack_pq2_to_gemm_t2(&pq2);
+        assert_eq!(t2.scale_f16, scale_bits);
+        for idx in 0..128 {
+            assert_eq!(unpack_gemm_t2_weight(&t2, idx), expected[idx], "mismatch at idx {idx}");
+        }
     }
 }

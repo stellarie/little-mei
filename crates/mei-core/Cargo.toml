@@ -1,0 +1,9 @@
+[package]
+name = "mei-core"
+version = "0.1.0"
+edition = "2021"
+description = "P0 2K hybrid trie tokenizer, MEI1 binary cartridge format, and verified shard dataset generator for little-mei"
+
+[lib]
+name = "mei_core"
+path = "src/lib.rs"

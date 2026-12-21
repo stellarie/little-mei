@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/mei-core",
     "crates/mei-gguf",
     "crates/mei-distill",
 ]
