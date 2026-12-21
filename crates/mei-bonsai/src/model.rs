@@ -749,3 +749,289 @@ pub fn record_forward_pass(
 
     Ok(())
 }
+
+/// Per-layer FP32 KV cache for autoregressive `B=1` multi-turn chat (`[n_layers][max_ctx, kv_dim]`).
+pub struct KvCache {
+    pub max_ctx: usize,
+    pub kv_dim: usize,
+    pub k: Vec<Vec<f32>>,
+    pub v: Vec<Vec<f32>>,
+}
+
+impl KvCache {
+    pub fn new(cfg: &BonsaiConfig, max_ctx: usize) -> Self {
+        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        let k = (0..cfg.n_layers).map(|_| vec![0.0f32; max_ctx * kv_dim]).collect();
+        let v = (0..cfg.n_layers).map(|_| vec![0.0f32; max_ctx * kv_dim]).collect();
+        Self { max_ctx, kv_dim, k, v }
+    }
+}
+
+/// Runs one exact autoregressive token step at sequence position `pos` using `KvCache`.
+/// If `compute_logits` is true, runs final RMSNorm + `lm_head` and returns greedy argmax token ID.
+pub fn forward_token_kv(
+    ctx: &VkCtx,
+    shaders: &mut ShaderLib<'_>,
+    model: &BonsaiModel<'_>,
+    ws: &BatchWorkspace<'_>,
+    kv: &mut KvCache,
+    pos: usize,
+    compute_logits: bool,
+) -> Result<Option<u32>, String> {
+    assert_eq!(ws.batch, 1);
+    if pos >= kv.max_ctx {
+        return Err(format!("KV cache overflow: pos={pos} >= max_ctx={}", kv.max_ctx));
+    }
+
+    let d = model.cfg.d_model as u32;
+    let f = model.cfg.ffn as u32;
+    let hd = model.cfg.head_dim;
+    let n_heads = model.cfg.n_heads;
+    let n_kv_heads = model.cfg.n_kv_heads;
+    let gqa_group = n_heads / n_kv_heads;
+    let q_dim = n_heads * hd;
+    let kv_dim = n_kv_heads * hd;
+    let scale = 1.0f32 / (hd as f32).sqrt();
+    let kernel = KERNEL_B16X64_T4;
+
+    ws.upload_rope_pos(&model.cfg, pos)?;
+
+    let rms_q_push = RmsNormPush {
+        kq: d / 4,
+        eps: model.cfg.rms_norm_eps,
+        kpq: d / 4,
+        pad: 0,
+    };
+    let head_rms_push = RmsNormPush {
+        kq: (hd as u32) / 4,
+        eps: model.cfg.rms_norm_eps,
+        kpq: (hd as u32) / 4,
+        pad: 0,
+    };
+    let q_rope_push = RopePush {
+        ld: q_dim as u32,
+        hd: hd as u32,
+        t: 1,
+        pairs: (n_heads * (hd / 2)) as u32,
+    };
+    let k_rope_push = RopePush {
+        ld: kv_dim as u32,
+        hd: hd as u32,
+        t: 1,
+        pairs: (n_kv_heads * (hd / 2)) as u32,
+    };
+    let quant_o_push = QuantRowsPush {
+        kp: q_dim as u32,
+        kvalid: q_dim as u32,
+        lda: q_dim as u32,
+        up_off: 0,
+    };
+    let quant_swiglu_push = QuantRowsPush {
+        kp: f,
+        kvalid: f,
+        lda: 2 * f,
+        up_off: f,
+    };
+
+    let cmd = ctx.cmd()?;
+    let mut scores = vec![0.0f32; pos + 1];
+    let mut attn_out_host = vec![0.0f32; q_dim];
+
+    for (l_idx, layer) in model.layers.iter().enumerate() {
+        // Part A: RMSNorm -> Q,K,V -> Q/K-norm -> RoPE
+        cmd.begin(false)?;
+        let p_rmsnorm_q = shaders.get("rmsnorm_q")?;
+        cmd.dispatch(
+            p_rmsnorm_q,
+            &[&ws.x, &layer.attn_norm, &ws.dummy, &ws.xq, &ws.xs, &ws.xsum],
+            None,
+            Some(&rms_q_push),
+            1,
+            1,
+            1,
+        )?;
+        cmd.barrier()?;
+
+        dispatch_gemm_t2(&cmd, shaders, kernel, &layer.wq, &ws.xq, &ws.xs, &ws.q, &ws.dummy, &ws.xsum, 1)?;
+        dispatch_gemm_t2(&cmd, shaders, kernel, &layer.wk, &ws.xq, &ws.xs, &ws.k, &ws.dummy, &ws.xsum, 1)?;
+        dispatch_gemm_t2(&cmd, shaders, kernel, &layer.wv, &ws.xq, &ws.xs, &ws.v, &ws.dummy, &ws.xsum, 1)?;
+        cmd.barrier()?;
+
+        if let (Some(qn), Some(kn)) = (&layer.attn_q_norm, &layer.attn_k_norm) {
+            let p_rmsnorm = shaders.get("rmsnorm")?;
+            cmd.dispatch(
+                p_rmsnorm,
+                &[&ws.q, qn, &ws.q, &ws.dummy, &ws.dummy, &ws.dummy],
+                None,
+                Some(&head_rms_push),
+                n_heads as u32,
+                1,
+                1,
+            )?;
+            cmd.dispatch(
+                p_rmsnorm,
+                &[&ws.k, kn, &ws.k, &ws.dummy, &ws.dummy, &ws.dummy],
+                None,
+                Some(&head_rms_push),
+                n_kv_heads as u32,
+                1,
+                1,
+            )?;
+            cmd.barrier()?;
+        }
+
+        let p_rope = shaders.get("rope")?;
+        cmd.dispatch(
+            p_rope,
+            &[&ws.q, &ws.rope_cos, &ws.rope_sin],
+            None,
+            Some(&q_rope_push),
+            ceil_div(q_rope_push.pairs, 64),
+            1,
+            1,
+        )?;
+        cmd.dispatch(
+            p_rope,
+            &[&ws.k, &ws.rope_cos, &ws.rope_sin],
+            None,
+            Some(&k_rope_push),
+            ceil_div(k_rope_push.pairs, 64),
+            1,
+            1,
+        )?;
+        cmd.barrier()?;
+        cmd.end()?;
+        cmd.submit(true)?;
+
+        // Part B: Exact causal GQA attention with KV cache
+        let q_vec: Vec<f32> = ws.q.read_vec(0, q_dim)?;
+        let k_vec: Vec<f32> = ws.k.read_vec(0, kv_dim)?;
+        let v_vec: Vec<f32> = ws.v.read_vec(0, kv_dim)?;
+
+        let slot = pos * kv_dim;
+        kv.k[l_idx][slot..slot + kv_dim].copy_from_slice(&k_vec);
+        kv.v[l_idx][slot..slot + kv_dim].copy_from_slice(&v_vec);
+
+        let k_layer = &kv.k[l_idx];
+        let v_layer = &kv.v[l_idx];
+        for h in 0..n_heads {
+            let kv_h = h / gqa_group;
+            let q_slice = &q_vec[h * hd..(h + 1) * hd];
+            let mut max_s = f32::NEG_INFINITY;
+            for t in 0..=pos {
+                let k_slice = &k_layer[t * kv_dim + kv_h * hd..t * kv_dim + (kv_h + 1) * hd];
+                let mut dot = 0.0f32;
+                for i in 0..hd {
+                    dot += q_slice[i] * k_slice[i];
+                }
+                let s = dot * scale;
+                scores[t] = s;
+                if s > max_s {
+                    max_s = s;
+                }
+            }
+            let mut sum_exp = 0.0f32;
+            for t in 0..=pos {
+                let e = (scores[t] - max_s).exp();
+                scores[t] = e;
+                sum_exp += e;
+            }
+            let inv = 1.0f32 / sum_exp;
+            let out_slice = &mut attn_out_host[h * hd..(h + 1) * hd];
+            out_slice.fill(0.0);
+            for t in 0..=pos {
+                let w = scores[t] * inv;
+                let v_slice = &v_layer[t * kv_dim + kv_h * hd..t * kv_dim + (kv_h + 1) * hd];
+                for i in 0..hd {
+                    out_slice[i] += w * v_slice[i];
+                }
+            }
+        }
+        ws.attn_out.write_slice(0, &attn_out_host)?;
+
+        // Part C: Wo + residual + FFN + residual
+        cmd.begin(false)?;
+        let p_quant = shaders.get("quant_rows")?;
+        cmd.dispatch(
+            p_quant,
+            &[&ws.attn_out, &ws.dummy, &ws.xq, &ws.xs, &ws.xsum],
+            None,
+            Some(&quant_o_push),
+            1,
+            1,
+            1,
+        )?;
+        cmd.barrier()?;
+
+        dispatch_gemm_t2(&cmd, shaders, kernel, &layer.wo, &ws.xq, &ws.xs, &ws.proj, &ws.dummy, &ws.xsum, 1)?;
+        cmd.barrier()?;
+        record_axpy(&cmd, shaders, &ws.proj, &ws.x, d, 1.0)?;
+        cmd.barrier()?;
+
+        let p_rmsnorm_q = shaders.get("rmsnorm_q")?;
+        cmd.dispatch(
+            p_rmsnorm_q,
+            &[&ws.x, &layer.ffn_norm, &ws.dummy, &ws.xq, &ws.xs, &ws.xsum],
+            None,
+            Some(&rms_q_push),
+            1,
+            1,
+            1,
+        )?;
+        cmd.barrier()?;
+
+        dispatch_gemm_t2(&cmd, shaders, kernel, &layer.w_gate_up, &ws.xq, &ws.xs, &ws.gu, &ws.dummy, &ws.xsum, 1)?;
+        cmd.barrier()?;
+
+        let p_swiglu_q = shaders.get("quant_rows_swiglu")?;
+        cmd.dispatch(
+            p_swiglu_q,
+            &[&ws.gu, &ws.dummy, &ws.ffn_xq, &ws.ffn_xs, &ws.ffn_xsum],
+            None,
+            Some(&quant_swiglu_push),
+            1,
+            1,
+            1,
+        )?;
+        cmd.barrier()?;
+
+        dispatch_gemm_t2(&cmd, shaders, kernel, &layer.w_down, &ws.ffn_xq, &ws.ffn_xs, &ws.proj, &ws.dummy, &ws.ffn_xsum, 1)?;
+        cmd.barrier()?;
+        record_axpy(&cmd, shaders, &ws.proj, &ws.x, d, 1.0)?;
+        cmd.barrier()?;
+        cmd.end()?;
+        cmd.submit(true)?;
+    }
+
+    if !compute_logits {
+        return Ok(None);
+    }
+
+    cmd.begin(false)?;
+    let p_rmsnorm_q = shaders.get("rmsnorm_q")?;
+    cmd.dispatch(
+        p_rmsnorm_q,
+        &[&ws.x, &model.output_norm, &ws.dummy, &ws.xq, &ws.xs, &ws.xsum],
+        None,
+        Some(&rms_q_push),
+        1,
+        1,
+        1,
+    )?;
+    cmd.barrier()?;
+    dispatch_gemm_t2(&cmd, shaders, kernel, &model.lm_head, &ws.xq, &ws.xs, &ws.logits, &ws.dummy, &ws.xsum, 1)?;
+    cmd.barrier()?;
+    cmd.end()?;
+    cmd.submit(true)?;
+
+    let logits: Vec<f32> = ws.logits.read_vec(0, model.cfg.vocab_size)?;
+    let mut best_id = 0u32;
+    let mut best_val = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best_val {
+            best_val = v;
+            best_id = i as u32;
+        }
+    }
+    Ok(Some(best_id))
+}

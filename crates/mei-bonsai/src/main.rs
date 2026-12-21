@@ -8,9 +8,10 @@ use little_vk::host::VkCtx;
 use little_vk::shaders::ShaderLib;
 use mei_bonsai::mem::self_rss;
 use mei_bonsai::model::{
-    record_forward_pass, BatchWorkspace, BonsaiModel, GemmT2Kernel, KERNEL_B128X64_T8,
-    KERNEL_B16X64_T4, KERNEL_B32X64_T4, KERNEL_B64X64_T8,
+    forward_token_kv, record_forward_pass, BatchWorkspace, BonsaiModel, GemmT2Kernel, KvCache,
+    KERNEL_B128X64_T8, KERNEL_B16X64_T4, KERNEL_B32X64_T4, KERNEL_B64X64_T8,
 };
+use mei_bonsai::tokenizer::GgufTokenizer;
 
 fn default_vk_repo() -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -32,19 +33,29 @@ fn pick_kernels_for_batch(batch: usize) -> Vec<GemmT2Kernel> {
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: mei-bonsai <model.gguf> [--batches 1,8,16,32,64] [--steps 16] [--warmup 2]");
+        eprintln!("Usage: mei-bonsai [--chat] <model.gguf> [--batches 1,8,16,32,64,128,256] [--steps 16] [--warmup 2]");
         std::process::exit(1);
     }
 
-    let model_path = PathBuf::from(&args[1]);
+    let mut chat_mode = false;
+    let mut model_path: Option<PathBuf> = None;
     let mut batches: Vec<usize> = vec![1, 8, 16, 32, 64, 128, 256];
     let mut steps: usize = 16;
     let mut warmup: usize = 2;
+    let mut max_new_tokens: usize = 96;
     let mut vk_repo = default_vk_repo();
 
-    let mut i = 2;
+    let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--chat" => {
+                chat_mode = true;
+                i += 1;
+            }
+            "--max-tokens" if i + 1 < args.len() => {
+                max_new_tokens = args[i + 1].parse().unwrap_or(96);
+                i += 2;
+            }
             "--batches" if i + 1 < args.len() => {
                 batches = args[i + 1]
                     .split(',')
@@ -64,14 +75,155 @@ fn main() {
                 vk_repo = PathBuf::from(&args[i + 1]);
                 i += 2;
             }
+            s if !s.starts_with("--") && model_path.is_none() => {
+                model_path = Some(PathBuf::from(s));
+                i += 1;
+            }
             _ => i += 1,
         }
     }
 
-    if let Err(e) = run(&model_path, &vk_repo, &batches, steps, warmup) {
+    let Some(model_path) = model_path else {
+        eprintln!("Usage: mei-bonsai [--chat] <model.gguf>");
+        std::process::exit(1);
+    };
+
+    let res = if chat_mode {
+        run_chat(&model_path, &vk_repo, max_new_tokens)
+    } else {
+        run(&model_path, &vk_repo, &batches, steps, warmup)
+    };
+    if let Err(e) = res {
         eprintln!("[mei-bonsai] ERROR: {e}");
         std::process::exit(1);
     }
+}
+
+fn run_chat(model_path: &Path, vk_repo: &Path, max_new_tokens: usize) -> Result<(), String> {
+    let ctx = VkCtx::new(0, 0, true)?;
+    let dev = ctx.info()?;
+    println!(
+        "[mei-bonsai] CHAT MODE | GPU: {} | VRAM: {:.2} GiB",
+        dev.name,
+        dev.heap_device_local as f64 / (1024.0 * 1024.0 * 1024.0),
+    );
+
+    let tok = GgufTokenizer::from_gguf(model_path)?;
+    println!(
+        "[mei-bonsai] Tokenizer loaded: vocab={} merges={} eos={:?}",
+        tok.id_to_token.len(),
+        tok.merges.len(),
+        tok.eos_ids
+    );
+
+    let mut shaders = ShaderLib::load(&ctx, vk_repo)?;
+    let t_load = Instant::now();
+    let (model, mut gguf) = BonsaiModel::load_streaming(&ctx, model_path)?;
+    println!("[mei-bonsai] Model loaded in {:.2}s", t_load.elapsed().as_secs_f64());
+
+    let ws = BatchWorkspace::new(&ctx, &model.cfg, 1)?;
+    let mut kv = KvCache::new(&model.cfg, 512);
+    let mut emb = vec![0.0f32; model.cfg.d_model];
+    let mut pos = 0usize;
+    let mut total_gen_tokens = 0usize;
+    let mut total_gen_s = 0.0f64;
+
+    let turns = [
+        "Hi! My name is Stella and I'm building a tiny 100 MB AI engine in Rust. Say hello in one short sentence!",
+        "What is my name and what language am I using?",
+        "Give me a one-line Rust function that adds two i32 numbers.",
+    ];
+
+    for (turn_idx, user_msg) in turns.iter().enumerate() {
+        let prompt = if turn_idx == 0 {
+            format!(
+                "<|im_start|>system\nYou are a helpful, concise assistant.<|im_end|>\n<|im_start|>user\n{user_msg}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+            )
+        } else {
+            format!(
+                "\n<|im_start|>user\n{user_msg}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+            )
+        };
+        let prompt_ids = tok.encode(&prompt);
+        println!("\n=== Turn {} (prompt_tokens={}, ctx_pos={}) ===", turn_idx + 1, prompt_ids.len(), pos);
+        println!("User: {user_msg}");
+
+        // Prefill prompt tokens into KV cache
+        let mut next_tok = 0u32;
+        for (idx, &tid) in prompt_ids.iter().enumerate() {
+            gguf.read_pq2_row_f32(
+                "token_embd.weight",
+                tid as usize,
+                model.cfg.d_model,
+                model.layout,
+                model.code_map,
+                &mut emb,
+            )?;
+            ws.x.write_slice(0, &emb)?;
+            let is_last = idx + 1 == prompt_ids.len();
+            if let Some(pred) = forward_token_kv(&ctx, &mut shaders, &model, &ws, &mut kv, pos, is_last)? {
+                next_tok = pred;
+            }
+            pos += 1;
+        }
+
+        // Autoregressive decode
+        let mut gen_ids = Vec::new();
+        let t_gen = Instant::now();
+        for _ in 0..max_new_tokens {
+            if tok.is_eos(next_tok) {
+                // Feed <|im_end|> into KV cache so next turn sees clean boundary
+                gguf.read_pq2_row_f32(
+                    "token_embd.weight",
+                    next_tok as usize,
+                    model.cfg.d_model,
+                    model.layout,
+                    model.code_map,
+                    &mut emb,
+                )?;
+                ws.x.write_slice(0, &emb)?;
+                let _ = forward_token_kv(&ctx, &mut shaders, &model, &ws, &mut kv, pos, false)?;
+                pos += 1;
+                break;
+            }
+            gen_ids.push(next_tok);
+            gguf.read_pq2_row_f32(
+                "token_embd.weight",
+                next_tok as usize,
+                model.cfg.d_model,
+                model.layout,
+                model.code_map,
+                &mut emb,
+            )?;
+            ws.x.write_slice(0, &emb)?;
+            next_tok = forward_token_kv(&ctx, &mut shaders, &model, &ws, &mut kv, pos, true)?
+                .unwrap_or(0);
+            pos += 1;
+        }
+        let gen_s = t_gen.elapsed().as_secs_f64();
+        total_gen_tokens += gen_ids.len();
+        total_gen_s += gen_s;
+        let reply = tok.decode(&gen_ids);
+        println!("Assistant: {}", reply.trim());
+        println!(
+            "[turn {} stats: gen_tokens={} decode={:.2} tok/s]",
+            turn_idx + 1,
+            gen_ids.len(),
+            gen_ids.len() as f64 / gen_s.max(1e-6)
+        );
+    }
+
+    let rss = self_rss();
+    println!(
+        "\n[mei-bonsai] CHAT SUMMARY: total_gen_tokens={} | avg_decode={:.2} tok/s | peak_vram={:.2} MiB ({} B) | peak_host_rss={:.2} MiB ({} B)",
+        total_gen_tokens,
+        total_gen_tokens as f64 / total_gen_s.max(1e-6),
+        ctx.peak_device_bytes() as f64 / (1024.0 * 1024.0),
+        ctx.peak_device_bytes(),
+        rss.peak_working_set_bytes as f64 / (1024.0 * 1024.0),
+        rss.peak_working_set_bytes,
+    );
+    Ok(())
 }
 
 fn run(
