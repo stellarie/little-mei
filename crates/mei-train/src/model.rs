@@ -597,7 +597,6 @@ fn causal_attn_fwd(
 /// Device-resident FP32 master weights and gradients for one unique transformer block.
 struct SlimParam<'a> {
     w: VkBuf<'a>,
-    dw: VkBuf<'a>,
     mq: VkBuf<'a>,
     msc: VkBuf<'a>,
     len: u32,
@@ -613,7 +612,6 @@ impl<'a> SlimParam<'a> {
     ) -> Result<(Self, u64), String> {
         let len = init.len() as u32;
         let w = ctx.alloc_slice(init, &format!("mei.{name}"))?;
-        let dw = ctx.alloc_zeros((len as u64) * 4, &format!("mei.d{name}"))?;
         let n_blocks = ceil_div(len, 128) as u64;
         let mq_bytes = n_blocks * 128;
         let msc_bytes = n_blocks * 4;
@@ -622,7 +620,6 @@ impl<'a> SlimParam<'a> {
         Ok((
             Self {
                 w,
-                dw,
                 mq,
                 msc,
                 len,
@@ -630,6 +627,30 @@ impl<'a> SlimParam<'a> {
             },
             mq_bytes + msc_bytes,
         ))
+    }
+}
+
+struct LayerGradBufs<'a> {
+    wqkv: VkBuf<'a>,
+    wo: VkBuf<'a>,
+    w1: VkBuf<'a>,
+    w2: VkBuf<'a>,
+}
+
+impl<'a> LayerGradBufs<'a> {
+    fn alloc(
+        ctx: &'a VkCtx,
+        qkv_dim: usize,
+        d: usize,
+        f: usize,
+        prefix: &str,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            wqkv: ctx.alloc_zeros((qkv_dim * d * 4) as u64, &format!("mei.{prefix}.dwqkv"))?,
+            wo: ctx.alloc_zeros((d * d * 4) as u64, &format!("mei.{prefix}.dwo"))?,
+            w1: ctx.alloc_zeros((2 * f * d * 4) as u64, &format!("mei.{prefix}.dw1"))?,
+            w2: ctx.alloc_zeros((d * f * 4) as u64, &format!("mei.{prefix}.dw2"))?,
+        })
     }
 }
 
@@ -729,9 +750,15 @@ pub struct LoopedT2Trainer<'a> {
 
     // Tied embedding weights, gradient & Lion slim state
     embed: SlimParam<'a>,
+    embed_dw: VkBuf<'a>,
 
     // Unique layers: [0..n_prelude] prelude, [n_prelude..n_prelude+n_core] core, [..] coda
     layers: Vec<LayerBufs<'a>>,
+
+    // Single shared layer-wise gradient scratch on GPU (reused across layers with immediate lion_slim)
+    shared_dw: LayerGradBufs<'a>,
+    // Optional per-core-layer gradient accumulators only when active_loops > 1 && n_core > 1
+    core_dw: Vec<LayerGradBufs<'a>>,
 
     // Single shared t2 STE QAT shadow layer on GPU (reused across all layers to minimize VRAM)
     wqkv_q: VkBuf<'a>,
@@ -836,6 +863,7 @@ impl<'a> LoopedT2Trainer<'a> {
         let mut optim_state_bytes = 0u64;
         rng.fill_uniform_sym(&mut init_buf[..v * d], s_emb);
         let (embed, eb) = SlimParam::alloc(ctx, &init_buf[..v * d], "embed", false)?;
+        let embed_dw = ctx.alloc_zeros((v * d * 4) as u64, "mei.dembed")?;
         optim_state_bytes += eb;
 
         let mut layers = Vec::with_capacity(total_layers);
@@ -852,6 +880,21 @@ impl<'a> LoopedT2Trainer<'a> {
             layers.push(LayerBufs { wqkv, wo, w1, w2 });
         }
         drop(init_buf);
+
+        // Single shared layer-wise gradient scratch on GPU (~47 MB at 100m instead of ~428 MB)
+        let shared_dw = LayerGradBufs::alloc(ctx, qkv_dim, d, f, "shared")?;
+        let active_loops = if cfg.loop_bptt > 0 {
+            cfg.loop_bptt.min(cfg.n_loops)
+        } else {
+            cfg.n_loops
+        };
+        let mut core_dw = Vec::new();
+        if active_loops > 1 && cfg.n_core > 1 {
+            core_dw.reserve(cfg.n_core);
+            for c in 0..cfg.n_core {
+                core_dw.push(LayerGradBufs::alloc(ctx, qkv_dim, d, f, &format!("core{c}"))?);
+            }
+        }
 
         // Single shared QAT shadow layer on GPU
         let wqkv_q = ctx.alloc_zeros((qkv_dim * d * 4) as u64, "mei.wqkv_q")?;
@@ -909,7 +952,10 @@ impl<'a> LoopedT2Trainer<'a> {
             dummy,
             ones_d,
             embed,
+            embed_dw,
             layers,
+            shared_dw,
+            core_dw,
             wqkv_q,
             wo_q,
             w1_q,
@@ -1177,17 +1223,19 @@ impl<'a> LoopedT2Trainer<'a> {
         cmd.barrier()?;
 
         // 3. Tied LM head backward on GPU
-        record_gemm_bw_dw(&cmd, &mut self.shaders, &self.logits_buf, &self.xn_buf, &self.embed.dw, m, v, d, false)?;
+        record_gemm_bw_dw(&cmd, &mut self.shaders, &self.logits_buf, &self.xn_buf, &self.embed_dw, m, v, d, false)?;
         record_gemm_bw_dx(&cmd, &mut self.shaders, &self.logits_buf, &self.embed.w, &self.dx_tmp, m, v, d)?;
         cmd.barrier()?;
 
         // Final RMSNorm backward on GPU
         let eff_end = self.cfg.effective_layers();
         record_rmsnorm_bw_dx(&cmd, &mut self.shaders, &self.xs[eff_end], &self.ones_d, &self.dx_tmp, &self.dx_cur, &self.rinv_buf, m, d)?;
-        record_scale(&cmd, &mut self.shaders, &self.dx_orig, md, 0.0)?;
+        if self.cfg.n_loops > 1 {
+            record_scale(&cmd, &mut self.shaders, &self.dx_orig, md, 0.0)?;
+        }
         cmd.barrier()?;
 
-        // 4. Checkpointed backward across active effective layers in reverse
+        // 4. Checkpointed backward across active effective layers in reverse with immediate lion_slim
         // If `loop_bptt > 0`, skip early core loops `0..(n_loops - loop_bptt)` (forward-only no-grad).
         let skip_core_end = if self.cfg.loop_bptt > 0 && self.cfg.loop_bptt < self.cfg.n_loops {
             self.cfg.n_prelude + (self.cfg.n_loops - self.cfg.loop_bptt) * self.cfg.n_core
@@ -1195,7 +1243,16 @@ impl<'a> LoopedT2Trainer<'a> {
             self.cfg.n_prelude
         };
 
+        let lr_f = lr as f32;
+        let wd_f = 0.01f32;
         let sched = self.layer_schedule();
+        let mut remaining_visits = vec![0usize; self.cfg.total_layers()];
+        for &(eff, layer_idx, _) in &sched {
+            if eff >= self.cfg.n_prelude && eff < skip_core_end {
+                continue;
+            }
+            remaining_visits[layer_idx] += 1;
+        }
         let mut visited_layer = vec![false; self.cfg.total_layers()];
         let mut has_dx_orig = false;
 
@@ -1206,6 +1263,13 @@ impl<'a> LoopedT2Trainer<'a> {
             }
             let accum = visited_layer[layer_idx];
             visited_layer[layer_idx] = true;
+            remaining_visits[layer_idx] -= 1;
+            let is_last_visit = remaining_visits[layer_idx] == 0;
+
+            let use_core_dw = !self.core_dw.is_empty()
+                && layer_idx >= self.cfg.n_prelude
+                && layer_idx < self.cfg.n_prelude + self.cfg.n_core;
+            let core_idx = layer_idx.saturating_sub(self.cfg.n_prelude);
 
             // Re-quantize this layer's weights into shared QAT shadow
             self.record_quantize_layer_t2(&cmd, layer_idx)?;
@@ -1217,12 +1281,18 @@ impl<'a> LoopedT2Trainer<'a> {
             cmd.barrier()?;
             record_swiglu(&cmd, &mut self.shaders, &self.gu_buf, &self.act_buf, m, f)?;
             cmd.barrier()?;
-            record_gemm_bw_dw(&cmd, &mut self.shaders, &self.dx_cur, &self.act_buf, &self.layers[layer_idx].w2.dw, m, d, f, accum)?;
+            {
+                let dw = if use_core_dw { &self.core_dw[core_idx] } else { &self.shared_dw };
+                record_gemm_bw_dw(&cmd, &mut self.shaders, &self.dx_cur, &self.act_buf, &dw.w2, m, d, f, accum)?;
+            }
             record_gemm_bw_dx(&cmd, &mut self.shaders, &self.dx_cur, &self.w2_q, &self.dact_buf, m, d, f)?;
             cmd.barrier()?;
             record_swiglu_bw(&cmd, &mut self.shaders, &self.gu_buf, &self.dact_buf, &self.dgu_buf, m, f)?;
             cmd.barrier()?;
-            record_gemm_bw_dw(&cmd, &mut self.shaders, &self.dgu_buf, &self.xn_buf, &self.layers[layer_idx].w1.dw, m, 2 * f, d, accum)?;
+            {
+                let dw = if use_core_dw { &self.core_dw[core_idx] } else { &self.shared_dw };
+                record_gemm_bw_dw(&cmd, &mut self.shaders, &self.dgu_buf, &self.xn_buf, &dw.w1, m, 2 * f, d, accum)?;
+            }
             record_gemm_bw_dx(&cmd, &mut self.shaders, &self.dgu_buf, &self.w1_q, &self.dx_tmp, m, 2 * f, d)?;
             cmd.barrier()?;
 
@@ -1241,7 +1311,10 @@ impl<'a> LoopedT2Trainer<'a> {
             cmd.barrier()?;
 
             // Wo backward on GPU
-            record_gemm_bw_dw(&cmd, &mut self.shaders, &self.dx_cur, &self.ctx_buf, &self.layers[layer_idx].wo.dw, m, d, d, accum)?;
+            {
+                let dw = if use_core_dw { &self.core_dw[core_idx] } else { &self.shared_dw };
+                record_gemm_bw_dw(&cmd, &mut self.shaders, &self.dx_cur, &self.ctx_buf, &dw.wo, m, d, d, accum)?;
+            }
             record_gemm_bw_dx(&cmd, &mut self.shaders, &self.dx_cur, &self.wo_q, &self.dctx_buf, m, d, d)?;
             cmd.barrier()?;
 
@@ -1250,9 +1323,37 @@ impl<'a> LoopedT2Trainer<'a> {
             cmd.barrier()?;
 
             // Fused QKV projection backward on GPU
-            record_gemm_bw_dw(&cmd, &mut self.shaders, &self.dqkv_buf, &self.xn_buf, &self.layers[layer_idx].wqkv.dw, m, qkv_dim, d, accum)?;
+            {
+                let dw = if use_core_dw { &self.core_dw[core_idx] } else { &self.shared_dw };
+                record_gemm_bw_dw(&cmd, &mut self.shaders, &self.dqkv_buf, &self.xn_buf, &dw.wqkv, m, qkv_dim, d, accum)?;
+            }
             record_gemm_bw_dx(&cmd, &mut self.shaders, &self.dqkv_buf, &self.wqkv_q, &self.dx_tmp, m, qkv_dim, d)?;
             cmd.barrier()?;
+
+            // Immediate layer-wise lion_slim update once all visits to this physical layer are complete
+            if is_last_visit {
+                let layer = &self.layers[layer_idx];
+                let dw = if use_core_dw { &self.core_dw[core_idx] } else { &self.shared_dw };
+                for (p, g) in [
+                    (&layer.wqkv, &dw.wqkv),
+                    (&layer.wo, &dw.wo),
+                    (&layer.w1, &dw.w1),
+                    (&layer.w2, &dw.w2),
+                ] {
+                    record_lion_slim(
+                        &cmd,
+                        &mut self.shaders,
+                        &p.w,
+                        g,
+                        &p.mq,
+                        &p.msc,
+                        p.len,
+                        lr_f,
+                        if p.decay { wd_f } else { 0.0 },
+                    )?;
+                }
+                cmd.barrier()?;
+            }
 
             // RMSNorm backward + residual add into dx_cur
             record_rmsnorm_bw_dx(&cmd, &mut self.shaders, &self.xs[eff], &self.ones_d, &self.dx_tmp, &self.dx_norm_tmp, &self.rinv_buf, m, d)?;
@@ -1286,39 +1387,21 @@ impl<'a> LoopedT2Trainer<'a> {
             }
         }
 
-        // 5. Embed scatter-add gradient on GPU
-        record_embed_scatter(&cmd, &mut self.shaders, &self.dx_cur, &self.scatter_rows_buf, &self.scatter_ofs_buf, &self.embed.dw, v, d)?;
+        // 5. Embed scatter-add gradient on GPU + tied embedding lion_slim update
+        record_embed_scatter(&cmd, &mut self.shaders, &self.dx_cur, &self.scatter_rows_buf, &self.scatter_ofs_buf, &self.embed_dw, v, d)?;
         cmd.barrier()?;
 
-        // 6. In-place 8-bit 1-moment Lion (`lion_slim.comp`) update inside the SAME VkCmd!
-        let lr_f = lr as f32;
-        let wd_f = 0.01f32;
         record_lion_slim(
             &cmd,
             &mut self.shaders,
             &self.embed.w,
-            &self.embed.dw,
+            &self.embed_dw,
             &self.embed.mq,
             &self.embed.msc,
             self.embed.len,
             lr_f,
             if self.embed.decay { wd_f } else { 0.0 },
         )?;
-        for layer in &self.layers {
-            for p in [&layer.wqkv, &layer.wo, &layer.w1, &layer.w2] {
-                record_lion_slim(
-                    &cmd,
-                    &mut self.shaders,
-                    &p.w,
-                    &p.dw,
-                    &p.mq,
-                    &p.msc,
-                    p.len,
-                    lr_f,
-                    if p.decay { wd_f } else { 0.0 },
-                )?;
-            }
-        }
 
         cmd.end()?;
         cmd.submit(true)?;

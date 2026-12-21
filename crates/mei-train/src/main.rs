@@ -293,6 +293,7 @@ fn main() -> Result<(), String> {
     );
 
     let m = cfg.m();
+    let warmup_steps = 50usize.min((total_steps / 5).max(1));
     let mut avg_bytes_per_patch = 1.0f64;
     let init_loss: f64;
     let final_loss: f64;
@@ -333,9 +334,7 @@ fn main() -> Result<(), String> {
         if use_async {
             let prefetcher = AsyncBatchPrefetcher::spawn(corpus.clone(), cfg.batch_size, total_steps, 4);
             for step in 1..=total_steps {
-                let progress = (step - 1) as f64 / total_steps.max(1) as f64;
-                let lr = min_lr
-                    + 0.5 * (base_lr - min_lr) * (1.0 + (std::f64::consts::PI * progress).cos());
+                let lr = cosine_lr_with_warmup(step, total_steps, base_lr, min_lr, warmup_steps);
                 let batch = prefetcher.next_batch()?;
                 let read_loss = step % log_every == 0 || step == total_steps;
                 let metrics = trainer.train_step_gpu(&batch, lr, read_loss)?;
@@ -358,9 +357,7 @@ fn main() -> Result<(), String> {
         } else {
             let n_batches = (corpus.num_seqs / cfg.batch_size).max(1);
             for step in 1..=total_steps {
-                let progress = (step - 1) as f64 / total_steps.max(1) as f64;
-                let lr = min_lr
-                    + 0.5 * (base_lr - min_lr) * (1.0 + (std::f64::consts::PI * progress).cos());
+                let lr = cosine_lr_with_warmup(step, total_steps, base_lr, min_lr, warmup_steps);
                 let bi = (step - 1) % n_batches;
                 let batch = corpus.prepare_batch(bi * cfg.batch_size, cfg.batch_size);
                 let read_loss = step % log_every == 0 || step == total_steps;
@@ -411,11 +408,10 @@ fn main() -> Result<(), String> {
         let mut batch_masks = vec![0u8; m];
         let n_train_batches = (train_shard.num_seqs() / cfg.batch_size).max(1);
         let train_t0 = Instant::now();
+        let mut val_eval_secs = 0.0f64;
 
         for step in 1..=total_steps {
-            let progress = (step - 1) as f64 / total_steps.max(1) as f64;
-            let lr = min_lr
-                + 0.5 * (base_lr - min_lr) * (1.0 + (std::f64::consts::PI * progress).cos());
+            let lr = cosine_lr_with_warmup(step, total_steps, base_lr, min_lr, warmup_steps);
             let bi = (step - 1) % n_train_batches;
             train_shard.read_batch(
                 bi * cfg.batch_size,
@@ -434,11 +430,13 @@ fn main() -> Result<(), String> {
             let read_loss = step % log_every == 0 || step == total_steps;
             let metrics = trainer.train_step_gpu(&batch, lr, read_loss)?;
             if read_loss {
-                let elapsed = train_t0.elapsed().as_secs_f64();
-                let tok_s = (step * m) as f64 / elapsed.max(1e-6);
+                let elapsed = (train_t0.elapsed().as_secs_f64() - val_eval_secs).max(1e-6);
+                let tok_s = (step * m) as f64 / elapsed;
                 let rss = self_rss();
                 if let Some(ref mut vs) = val_shard {
+                    let vt0 = Instant::now();
                     let (vl, _, _) = trainer.evaluate_source(vs, 4)?;
+                    val_eval_secs += vt0.elapsed().as_secs_f64();
                     println!(
                         "Step {:4} | lr={:.5} | loss={:.4} | val_loss={:.4} | {:.0} tok/s | PeakRSS={:.2} MiB",
                         step,
@@ -460,7 +458,7 @@ fn main() -> Result<(), String> {
                 }
             }
         }
-        train_secs = train_t0.elapsed().as_secs_f64();
+        train_secs = (train_t0.elapsed().as_secs_f64() - val_eval_secs).max(1e-6);
         let (lf, _, _) = trainer.evaluate_source(&mut train_shard, 2)?;
         final_loss = lf;
         if let Some(ref mut vs) = val_shard {
@@ -516,4 +514,23 @@ fn main() -> Result<(), String> {
 
     println!("TRAINING COMPLETE!");
     Ok(())
+}
+
+fn cosine_lr_with_warmup(
+    step: usize,
+    total_steps: usize,
+    base_lr: f64,
+    min_lr: f64,
+    warmup_steps: usize,
+) -> f64 {
+    if total_steps <= 1 {
+        return base_lr;
+    }
+    let warmup = warmup_steps.min(total_steps / 2);
+    if warmup > 0 && step <= warmup {
+        return base_lr * (step as f64 / warmup as f64);
+    }
+    let decay_steps = (total_steps - warmup).max(1);
+    let progress = (step - warmup) as f64 / decay_steps as f64;
+    min_lr + 0.5 * (base_lr - min_lr) * (1.0 + (std::f64::consts::PI * progress).cos())
 }
