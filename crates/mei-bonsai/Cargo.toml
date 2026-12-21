@@ -1,0 +1,10 @@
+[package]
+name = "mei-bonsai"
+version = "0.1.0"
+edition = "2021"
+description = "Native Rust + little-vk runner and batched distillation benchmark for Ternary-Bonsai-8B (PQ2_0)"
+
+[dependencies]
+mei-gguf = { path = "../mei-gguf" }
+mei-core = { path = "../mei-core" }
+little-vk = { path = "../../../little-infer/vulkan" }
