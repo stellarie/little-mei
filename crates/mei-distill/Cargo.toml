@@ -1,0 +1,9 @@
+[package]
+name = "mei-distill"
+version = "0.1.0"
+edition = "2021"
+description = "Lean zero-dependency Rust distillation runner & RSS profiler for little-mei"
+
+[[bin]]
+name = "mei-distill"
+path = "src/main.rs"

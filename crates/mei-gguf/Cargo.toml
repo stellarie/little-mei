@@ -1,0 +1,13 @@
+[package]
+name = "mei-gguf"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency streaming GGUF v2/v3 metadata & tensor footprint inspector for little-mei"
+
+[lib]
+name = "mei_gguf"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mei-gguf"
+path = "src/main.rs"
