@@ -1,0 +1,875 @@
+#!/usr/bin/env python3
+"""Standalone CUDA trainer & bit-exact MEI1 cartridge exporter for little-mei."""
+
+import argparse
+import array
+import json
+import math
+import struct
+import time
+import urllib.request
+import zlib
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+VOCAB_SIZE = 2048
+TOK_PAD = 256
+TOK_BOS = 257
+TOK_EOS = 258
+TOK_USER = 259
+TOK_ASSISTANT = 260
+TOK_END = 261
+NO_TOKEN = 0xFFFF
+
+ALIGNMENT = 128
+MEI_FLAGS_LOOP_NORM = 1 << 0
+MEI_FLAGS_LOOP_INJECT = 1 << 1
+MEI_FLAGS_Q8_KV_CACHE = 1 << 3
+
+ARCH_CONFIGS = {
+    "100m": dict(
+        vocab_size=2048, d_model=1024, d_ff=3072, n_heads=16, n_kv_heads=1,
+        head_dim=64, n_prelude=1, n_core=7, n_coda=1, default_loops=2,
+        max_loops=4, context_window=2048,
+    ),
+    "212m": dict(
+        vocab_size=2048, d_model=1536, d_ff=4608, n_heads=24, n_kv_heads=1,
+        head_dim=64, n_prelude=1, n_core=6, n_coda=1, default_loops=2,
+        max_loops=4, context_window=2048,
+    ),
+    "600m": dict(
+        vocab_size=2048, d_model=2048, d_ff=6144, n_heads=32, n_kv_heads=1,
+        head_dim=64, n_prelude=1, n_core=10, n_coda=1, default_loops=2,
+        max_loops=4, context_window=2048,
+    ),
+}
+
+CONTROL_TOKENS = [
+    "<|pad|>", "<|bos|>", "<|eos|>", "<|user|>", "<|assistant|>", "<|end|>",
+    "<|call:math|>", "<|call:code|>", "<|call:arch|>",
+    "<|result:math|>", "<|result:code|>", "<|result:arch|>",
+    "<|error:math|>", "<|error:code|>", "<|error:arch|>",
+    "<|mem|>", "<|sys|>", "<|think|>", "<|sep|>",
+    "<|rsv0|>", "<|rsv1|>", "<|rsv2|>", "<|rsv3|>", "<|rsv4|>",
+    "<|rsv5|>", "<|rsv6|>", "<|rsv7|>", "<|rsv8|>", "<|rsv9|>",
+    "<|rsv10|>", "<|rsv11|>", "<|rsv12|>",
+]
+
+CURATED_FRAGMENTS = [
+    # Whitespace & indentation runs
+    "        ", "    ", "  ", "\r\n", "\n\n", "\n    ", "\n        ", "\n  ", "\t\t",
+    # Multi-char operators & delimiters
+    "->", "=>", "::", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "+=", "-=", "*=", "/=",
+    "%=", "&=", "|=", "^=", "..=", "..", "//", "/*", "*/", "///", "/** ", "#[", "#![", "()",
+    "[]", "{}", "();", "{}", " {", "} ", ", ", ": ", "; ", " = ", " + ", " - ", " * ", " / ",
+    " == ", " != ", " <= ", " >= ", " && ", " || ", " -> ", " => ", " += ", " -= ", " *= ",
+    " /= ", " % ", " & ", " | ", " ^ ", " << ", " >> ", " < ", " > ", " : ", " ? ",
+    # Rust & C keywords
+    "pub fn ", "fn ", "let mut ", "let ", "const ", "static ", "struct ", "enum ", "impl ",
+    "trait ", "type ", "mod ", "use ", "pub ", "crate::", "super::", "self.", "Self", "match ",
+    "if ", "else if ", "else ", "for ", "while ", "loop ", "break", "continue", "return ",
+    "return;", "where ", "async ", "await", "move ", "ref ", "mut ", "unsafe ", "extern ",
+    "as ", "in ", "true", "false", "Some(", "None", "Ok(", "Err(", "Result<", "Option<",
+    "Vec<", "String", "&str", "&mut ", "&[", "usize", "isize", "bool", "char", "void ",
+    "int ", "long ", "short ", "float ", "double ", "unsigned ", "signed ", "size_t ",
+    "uint", "int_", "typedef ", "sizeof(", "include ", "#include", "#define ", "NULL",
+    "nullptr", "switch ", "case ", "default:", "inline ", "volatile ", "restrict ", "assert",
+    "assert_eq!", "debug_assert!", "println!", "format!", "vec!", "panic!", "unwrap()",
+    "expect(", "clone()", "iter()", "into_iter()", "collect()", "len()", "is_empty()",
+    "push(", "pop()", "extend(", "from(", "into()", "default()", "new()", "with_capacity(",
+    # Math & symbolic reasoning keywords
+    "solve:", "solve ", "simplify:", "evaluate:", "compute ", "calculate ", "factor ",
+    "expand ", "derivative", "integral", "equation", "formula", "proof", "theorem",
+    "lemma", "therefore", "equals ", "equal ", "plus ", "minus ", "times ", "divided ",
+    "modulo ", "mod ", "remainder", "quotient", "product", "sum ", "difference", "square",
+    "cube", "root", "sqrt(", "abs(", "min(", "max(", "clamp(", "gcd(", "lcm(", "pow(",
+    "log(", "exp(", "sin(", "cos(", "tan(", "pi", "theta", "alpha", "beta", "gamma",
+    "delta", "sigma", "lambda", "matrix", "vector", "scalar", "linear", "quadratic",
+    "polynomial", "integer", "fraction", "decimal", "ratio", "percent", "prime", "even",
+    "odd", "positive", "negative", "zero", "step ", "Step ", "Answer:", "Result:", "Check:",
+    "Verify:", "Given ", "Let ", "Then ", "Thus ", "Hence ", "Substitute ", "Simplify ",
+    "x = ", "y = ", "z = ", "n = ", "a = ", "b = ", "c = ", "f(x)", "g(x)", "x^", "y^",
+    # Routing & architecture terms
+    "cartridge", "router", "specialist", "memory", "cache", "mmap", "buffer", "arena",
+    "header", "section", "offset", "length", "align", "checksum", "crc", "token", "vocab",
+    "trie", "embed", "weight", "layer", "block", "prelude", "core", "coda", "loop", "norm",
+    "attention", "query", "key", "value", "score", "logit", "softmax", "mask", "shard",
+    "batch", "epoch", "loss", "grad", "step", "train", "eval", "infer", "decode", "encode",
+    "prompt", "response", "context", "window", "stream", "slice", "chunk", "index", "table",
+    "array", "pointer", "reference", "bytes", "byte", "bits", "bit", "flag", "flags",
+    "config", "version", "magic", "format", "binary", "packed", "quant", "scale", "ternary",
+    # High-frequency English & chat words
+    " the ", " and ", " to ", " of ", " in ", " is ", " for ", " that ", " with ", " on ",
+    " as ", " are ", " be ", " this ", " by ", " from ", " or ", " an ", " at ", " not ",
+    " have ", " has ", " had ", " can ", " will ", " would ", " should ", " could ", " may ",
+    " it ", " its ", " we ", " you ", " your ", " they ", " their ", " them ", " our ",
+    " what ", " which ", " who ", " how ", " when ", " where ", " why ", " if ", " then ",
+    " else ", " but ", " so ", " because ", " while ", " into ", " out ", " up ", " down ",
+    " over ", " under ", " between ", " through ", " using ", " used ", " use ", " make ",
+    " makes ", " made ", " get ", " set ", " add ", " sub ", " mul ", " div ", " find ",
+    " check ", " verify ", " return ", " returns ", " value ", " values ", " number ",
+    " numbers ", " function ", " code ", " write ", " rust ", " Rust ", " C ", " math ",
+    " answer ", " result ", " output ", " input ", " data ", " file ", " path ", " line ",
+    " error ", " valid ", " invalid ", " exact ", " fast ", " small ", " large ", " total ",
+    " count ", " size ", " first ", " last ", " next ", " prev ", " start ", " end ",
+    " each ", " every ", " all ", " any ", " some ", " none ", " only ", " also ", " just ",
+    " more ", " most ", " less ", " least ", " same ", " other ", " another ", " such ",
+    " than ", " very ", " well ", " here ", " there ", " now ", " still ", " already ",
+    " always ", " never ", " often ", " usually ", " directly ", " simply ", " clearly ",
+    " Hello", " hello", " Hi", " hi", " Sure", " Yes", " No", " Please", " please",
+    " Thank", " thank", " What ", " How ", " Why ", " Write ", " Compute ", " Solve ",
+    " Calculate ", " Explain ", " Implement ", " Check ", " Find ", " Convert ", " Define ",
+    "The ", "This ", "That ", "It ", "We ", "You ", "Here ", "To ", "In ", "For ", "With ",
+    "If ", "When ", "Since ", "Because ", "Note:", "Example:",
+    # Common English/code suffixes and prefixes
+    "tion", "sion", "ment", "ness", "able", "ible", "ing ", "ed ", "er ", "est ", "ly ",
+    "al ", "ic ", "ive ", "ous ", "ful ", "less", "pre", "pro", "re", "un", "in", "im",
+    "de", "dis", "en", "em", "ex", "sub", "inter", "trans", "over", "under", "auto", "multi",
+    "ing", "ed", "er", "es", "or", "ar", "en", "on", "an", "in", "at", "it", "is", "as",
+    "to", "of", "th", "he", "nd", "ha", "et", "se", "ou", "st", "nt", "ng", "te", "re",
+    "ti", "ri", "ro", "le", "ve", "me", "de", "hi", "li", "ra", "co", "ne", "ea", "io",
+    "el", "ch", "ta", "ce", "ma", "si", "om", "ur", "ca", "la", "il", "di", "pe", "pa",
+    "pr", "tr", "str", "int", "val", "idx", "len", "cap", "ptr", "buf", "src", "dst",
+    "out", "tmp", "res", "ret", "err", "msg", "cfg", "ctx", "acc", "sum", "min", "max",
+    "num", "cnt", "pos", "cur", "end", "beg", "low", "mid", "high", "left", "right",
+    "top", "bot", "row", "col", "dim", "vec", "mat", "arr", "map", "set", "key", "node",
+    "edge", "tree", "list", "head", "tail", "root", "leaf", "item", "elem", "entry",
+    "field", "state", "mode", "kind", "name", "tag", "id", "fn", "op", "arg", "args",
+    "param", "body", "expr", "stmt", "decl", "var", "const", "mut", "ref", "pub", "mod",
+    "impl", "trait", "enum", "struct", "union", "macro", "test", "bench", "doc", "spec",
+    "plan", "task", "work", "run", "exec", "call", "send", "recv", "read", "write",
+    "open", "close", "load", "save", "init", "free", "alloc", "drop", "copy", "move",
+    "swap", "sort", "find", "scan", "parse", "emit", "pack", "unpack", "hash", "sign",
+    "verify", "check", "match", "split", "join", "trim", "push", "pop", "peek", "next",
+    "prev", "seek", "tell", "flush", "sync", "lock", "wait", "wake", "poll", "tick",
+    # Common code punctuation & patterns
+    ".len()", ".iter()", ".push(", ".get(", ".map(", ".filter(", ".sum()", ".min()", ".max()",
+    ".unwrap()", ".clone()", ".as_slice()", ".as_bytes()", ".to_vec()", ".to_string()",
+    ".into()", ".from(", "std::", "core::", "alloc::", "collections::", "fmt::", "io::",
+    "fs::", "path::", "cmp::", "ops::", "mem::", "ptr::", "slice::", "str::", "vec::",
+    "#[derive(", "#[test]", "#[cfg(test)]", "#[inline]", "#[allow(", "Debug", "Clone",
+    "Copy", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Default", "Display",
+    "Iterator", "From", "Into", "TryFrom", "TryInto", "AsRef", "AsMut", "Deref",
+    "fn main()", "mod tests", "use super::*;", "-> Result<", "-> Option<", "-> bool",
+    "-> usize", "-> Vec<", "-> String", "-> Self", "impl Default for ", "impl Display for ",
+    "match self", "if let Some(", "if let Ok(", "while let Some(", "for i in ",
+    "for x in ", "for item in ", "let mut ", "let Some(", "else {", "} else {",
+    "return Ok(", "return Err(", "return None;", "return true;", "return false;",
+    "break;", "continue;", "todo!()", "unreachable!()",
+]
+
+DATASET_URLS = {
+    "databricks-dolly-15k.jsonl": "https://huggingface.co/datasets/databricks/databricks-dolly-15k/resolve/main/databricks-dolly-15k.jsonl",
+    "alpaca_data_cleaned.json": "https://raw.githubusercontent.com/gururise/AlpacaDataCleaned/main/alpaca_data_cleaned.json",
+    "openassistant_best_replies_train.jsonl": "https://huggingface.co/datasets/timdettmers/openassistant-guanaco/resolve/main/openassistant_best_replies_train.jsonl",
+    "WizardLM_evol_instruct_V2_143k.json": "https://huggingface.co/datasets/WizardLMTeam/WizardLM_evol_instruct_V2_196k/resolve/main/WizardLM_evol_instruct_V2_143k.json",
+}
+
+
+class CompactTrie:
+    """Bit-exact Python mirror of crates/mei-core/src/trie.rs."""
+
+    def __init__(self, vocab):
+        assert len(vocab) == VOCAB_SIZE
+        self.vocab = vocab
+        build_nodes = [{"token_id": None, "children": {}}]
+        for tid in range(256, VOCAB_SIZE):
+            bseq = vocab[tid]
+            if not bseq:
+                continue
+            cur = 0
+            for b in bseq:
+                nxt = build_nodes[cur]["children"].get(b)
+                if nxt is None:
+                    nxt = len(build_nodes)
+                    build_nodes.append({"token_id": None, "children": {}})
+                    build_nodes[cur]["children"][b] = nxt
+                cur = nxt
+            build_nodes[cur]["token_id"] = tid
+
+        self.nodes = []
+        self.edges = []
+        self._fast_children = []
+        for bn in build_nodes:
+            items = sorted(bn["children"].items(), key=lambda kv: kv[0])
+            child_offset = len(self.edges)
+            child_count = len(items)
+            for b, child in items:
+                self.edges.append((b, child))
+            tid = bn["token_id"] if bn["token_id"] is not None else NO_TOKEN
+            self.nodes.append((tid, child_count, child_offset))
+            self._fast_children.append(bn["children"])
+
+    @classmethod
+    def p0_default(cls):
+        vocab = []
+        seen = set()
+        for b in range(256):
+            v = bytes([b])
+            seen.add(v)
+            vocab.append(v)
+        for tok in CONTROL_TOKENS:
+            v = tok.encode("utf-8")
+            seen.add(v)
+            vocab.append(v)
+        for cand in CURATED_FRAGMENTS:
+            if len(vocab) >= VOCAB_SIZE:
+                break
+            b = cand.encode("utf-8")
+            if len(b) < 2 or any(48 <= x <= 57 for x in b):
+                continue
+            if b not in seen:
+                seen.add(b)
+                vocab.append(b)
+        alpha = b"etaoinshrdlcumwfgypbvkjxqz_ \n\t.,:;()[]{}"
+        for a in alpha:
+            if len(vocab) >= VOCAB_SIZE:
+                break
+            for b in alpha:
+                if len(vocab) >= VOCAB_SIZE:
+                    break
+                pair = bytes([a, b])
+                if pair not in seen:
+                    seen.add(pair)
+                    vocab.append(pair)
+        assert len(vocab) == VOCAB_SIZE
+        return cls(vocab)
+
+    def encode(self, data: bytes):
+        out = []
+        n = len(data)
+        i = 0
+        nodes = self.nodes
+        fast = self._fast_children
+        while i < n:
+            node_idx = 0
+            best_tok = data[i]
+            best_len = 1
+            j = i
+            while j < n:
+                nxt = fast[node_idx].get(data[j])
+                if nxt is None:
+                    break
+                node_idx = nxt
+                j += 1
+                tok = nodes[node_idx][0]
+                if tok != NO_TOKEN:
+                    best_tok = tok
+                    best_len = j - i
+            out.append(best_tok)
+            i += best_len
+        return out
+
+    def encode_str(self, text: str):
+        return self.encode(text.encode("utf-8"))
+
+    def decode(self, tokens):
+        return b"".join(self.vocab[t] for t in tokens if 0 <= t < len(self.vocab))
+
+    def decode_to_string(self, tokens):
+        return self.decode(tokens).decode("utf-8", errors="replace")
+
+    def to_bytes(self) -> bytes:
+        parts = [struct.pack("<4sIII", b"MTR1", len(self.vocab), len(self.nodes), len(self.edges))]
+        for tok in self.vocab:
+            parts.append(struct.pack("<H", len(tok)))
+            parts.append(tok)
+        for tid, cnt, off in self.nodes:
+            parts.append(struct.pack("<HHI", tid, cnt, off))
+        for b, child in self.edges:
+            parts.append(struct.pack("<B3xI", b, child))
+        return b"".join(parts)
+
+
+def download_if_missing(name: str, url: str, dest: Path) -> bool:
+    if dest.exists() and dest.stat().st_size > 1024:
+        print(f"  [cached] {name} ({dest.stat().st_size / 1e6:.2f} MB)", flush=True)
+        return True
+    print(f"  [downloading] {name} ...", flush=True)
+    try:
+        urllib.request.urlretrieve(url, dest)
+        print(f"  [ok] {name} ({dest.stat().st_size / 1e6:.2f} MB)", flush=True)
+        return True
+    except Exception as e:
+        print(f"  [warn] failed to download {name}: {e}", flush=True)
+        return False
+
+
+def encode_turns(trie: CompactTrie, turns):
+    toks, masks = [], []
+    for u, a in turns:
+        u, a = u.strip(), a.strip()
+        if not u or not a:
+            continue
+        u_ids = trie.encode_str(u)
+        a_ids = trie.encode_str(a)
+        toks.append(TOK_USER); masks.append(0)
+        toks.extend(u_ids); masks.extend([0] * len(u_ids))
+        toks.append(TOK_END); masks.append(0)
+        toks.append(TOK_ASSISTANT); masks.append(0)
+        toks.extend(a_ids); masks.extend([1] * len(a_ids))
+        toks.append(TOK_END); masks.append(1)
+    return toks, masks
+
+
+def iter_all_conversations(data_dir: Path):
+    p = data_dir / "databricks-dolly-15k.jsonl"
+    if p.exists():
+        with p.open("r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                obj = json.loads(line)
+                inst = obj.get("instruction", "").strip()
+                ctx = obj.get("context", "").strip()
+                resp = obj.get("response", "").strip()
+                user = f"{inst}\n\n{ctx}" if ctx else inst
+                if user and resp:
+                    yield [(user, resp)]
+
+    p = data_dir / "alpaca_data_cleaned.json"
+    if p.exists():
+        with p.open("r", encoding="utf-8", errors="ignore") as f:
+            for obj in json.load(f):
+                inst = obj.get("instruction", "").strip()
+                inp = obj.get("input", "").strip()
+                out = obj.get("output", "").strip()
+                user = f"{inst}\n\n{inp}" if inp else inst
+                if user and out:
+                    yield [(user, out)]
+
+    p = data_dir / "openassistant_best_replies_train.jsonl"
+    if p.exists():
+        with p.open("r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                text = json.loads(line).get("text", "")
+                turns = []
+                for chunk in text.split("### Human:"):
+                    if "### Assistant:" in chunk:
+                        u, a = chunk.split("### Assistant:", 1)
+                        turns.append((u.strip(), a.strip()))
+                if turns:
+                    yield turns
+
+    p = data_dir / "WizardLM_evol_instruct_V2_143k.json"
+    if p.exists():
+        with p.open("r", encoding="utf-8", errors="ignore") as f:
+            for obj in json.load(f):
+                convs = obj.get("conversations", [])
+                turns = []
+                pending_u = None
+                for m in convs:
+                    role = m.get("from", "")
+                    val = m.get("value", "")
+                    if role == "human":
+                        pending_u = val
+                    elif role == "gpt" and pending_u is not None:
+                        turns.append((pending_u, val))
+                        pending_u = None
+                if turns:
+                    yield turns
+
+
+def write_meis_shard(path: Path, seq_len: int, tokens: list, masks: list) -> int:
+    rem = len(tokens) % seq_len
+    if rem != 0:
+        pad = seq_len - rem
+        tokens.extend([TOK_PAD] * pad)
+        masks.extend([0] * pad)
+    num_seqs = len(tokens) // seq_len
+    with path.open("wb") as f:
+        f.write(struct.pack("<4sIII", b"MEIS", seq_len, num_seqs, 0))
+        arr = array.array("H", tokens)
+        if arr.itemsize != 2:
+            raise RuntimeError("Unexpected uint16 itemsize")
+        arr.tofile(f)
+        f.write(bytes(masks))
+    return num_seqs
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-5):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x):
+        orig = x.dtype
+        xf = x.float()
+        inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (xf * inv).to(orig) * self.weight
+
+
+class T2Linear(nn.Module):
+    """Straight-Through Estimator (STE) ternary linear matching quant_t2 (128-block absmean)."""
+
+    def __init__(self, in_features: int, out_features: int):
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.weight = nn.Parameter(torch.empty(out_features, in_features))
+        nn.init.normal_(self.weight, mean=0.0, std=0.02)
+
+    def forward(self, x):
+        w = self.weight
+        n, k = w.shape
+        pad = (128 - (k % 128)) % 128
+        w_pad = F.pad(w, (0, pad)) if pad else w
+        wb = w_pad.view(n, -1, 128)
+        scale = wb.abs().mean(dim=-1, keepdim=True).clamp(min=1e-6)
+        w_q = (wb / scale).round().clamp(-1.0, 1.0) * scale
+        w_q = w_q.view(n, -1)[:, :k]
+        w_ste = w + (w_q - w).detach()
+        return F.linear(x, w_ste.to(x.dtype))
+
+
+class MeiBlock(nn.Module):
+    def __init__(self, d_model: int, d_ff: int, n_heads: int, n_kv_heads: int, head_dim: int):
+        super().__init__()
+        self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads
+        self.head_dim = head_dim
+        kv_dim = n_kv_heads * head_dim
+
+        self.norm_attn = RMSNorm(d_model)
+        self.wq = T2Linear(d_model, d_model)
+        self.wk = T2Linear(d_model, kv_dim)
+        self.wv = T2Linear(d_model, kv_dim)
+        self.wo = T2Linear(d_model, d_model)
+
+        self.norm_ffn = RMSNorm(d_model)
+        self.wg = T2Linear(d_model, d_ff)
+        self.wu = T2Linear(d_model, d_ff)
+        self.wd = T2Linear(d_ff, d_model)
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm_attn(x)
+        q = self.wq(h).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        k = self.wk(h).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        v = self.wv(h).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        if self.n_kv_heads != self.n_heads:
+            rep = self.n_heads // self.n_kv_heads
+            k = k.repeat_interleave(rep, dim=1)
+            v = v.repeat_interleave(rep, dim=1)
+        attn = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        attn = attn.transpose(1, 2).contiguous().view(B, T, D)
+        x = x + self.wo(attn)
+
+        h2 = self.norm_ffn(x)
+        ffn = self.wd(F.silu(self.wg(h2)) * self.wu(h2))
+        return x + ffn
+
+
+class LittleMeiModel(nn.Module):
+    def __init__(self, cfg: dict, enable_jepa: bool = True):
+        super().__init__()
+        self.cfg = cfg
+        d = cfg["d_model"]
+        f = cfg["d_ff"]
+        nh = cfg["n_heads"]
+        nkv = cfg["n_kv_heads"]
+        hd = cfg["head_dim"]
+        self.embed = nn.Embedding(cfg["vocab_size"], d)
+        nn.init.normal_(self.embed.weight, mean=0.0, std=0.02)
+
+        self.prelude = nn.ModuleList([MeiBlock(d, f, nh, nkv, hd) for _ in range(cfg["n_prelude"])])
+        self.core = nn.ModuleList([MeiBlock(d, f, nh, nkv, hd) for _ in range(cfg["n_core"])])
+        self.coda = nn.ModuleList([MeiBlock(d, f, nh, nkv, hd) for _ in range(cfg["n_coda"])])
+        self.norm_loop = RMSNorm(d)
+        self.norm_final = RMSNorm(d)
+
+        self.enable_jepa = enable_jepa
+        if enable_jepa:
+            self.jepa_pred = nn.Sequential(
+                nn.Linear(d, d, bias=False),
+                nn.SiLU(),
+                nn.Linear(d, d, bias=False),
+            )
+
+    def forward(self, idx, loops=None, return_hidden=False):
+        loops = loops or self.cfg["default_loops"]
+        x = self.embed(idx)
+        for blk in self.prelude:
+            x = blk(x)
+        x_orig = x
+        for lp in range(loops):
+            if lp > 0:
+                x = self.norm_loop(x) + x_orig
+            for blk in self.core:
+                x = blk(x)
+        for blk in self.coda:
+            x = blk(x)
+        h = self.norm_final(x)
+        logits = F.linear(h, self.embed.weight.to(h.dtype))
+        if return_hidden:
+            return logits, h
+        return logits
+
+
+class MeisDataset:
+    def __init__(self, path: Path):
+        with path.open("rb") as f:
+            hdr = f.read(16)
+        magic, self.seq_len, self.num_seqs, _ = struct.unpack("<4sIII", hdr)
+        assert magic == b"MEIS", f"Invalid MEIS magic: {magic}"
+        total = self.seq_len * self.num_seqs
+        self.tokens = np.memmap(path, dtype=np.uint16, mode="r", offset=16, shape=(self.num_seqs, self.seq_len))
+        self.masks = np.memmap(path, dtype=np.uint8, mode="r", offset=16 + total * 2, shape=(self.num_seqs, self.seq_len))
+
+    def sample_batch(self, batch_size: int, seq_len: int, rng: np.random.Generator):
+        idxs = rng.integers(0, self.num_seqs, size=batch_size)
+        toks = self.tokens[idxs, :seq_len].astype(np.int64)
+        msks = self.masks[idxs, :seq_len].astype(np.float32)
+        return torch.from_numpy(toks), torch.from_numpy(msks)
+
+
+def align_up(n: int, align: int) -> int:
+    return (n + (align - 1)) & ~(align - 1)
+
+
+def quant_pack_q8(w_f32: np.ndarray) -> bytes:
+    """Bit-exact mirror of little_vk::pack::quant_q8 + Q8MatrixView layout."""
+    n, k = w_f32.shape
+    kp = align_up(k, 32)
+    nb = kp // 32
+    w_pad = np.zeros((n, kp), dtype=np.float32)
+    w_pad[:, :k] = w_f32
+    wb = w_pad.reshape(n, nb, 32)
+    amax = np.max(np.abs(wb), axis=-1)
+    scales_f16 = (amax / 127.0).astype(np.float16)
+    sf = scales_f16.astype(np.float32)
+    safe = np.where(sf > 0.0, sf, 1.0)[..., None]
+    scaled = wb / safe
+    q = np.clip(np.sign(scaled) * np.floor(np.abs(scaled) + 0.5), -127.0, 127.0).astype(np.int8)
+    w_bytes = q.tobytes()
+    s_bytes = scales_f16.view(np.uint16).astype("<u2").tobytes()
+    w_pad_bytes = b"\x00" * (align_up(len(w_bytes), 16) - len(w_bytes))
+    s_pad_bytes = b"\x00" * (align_up(len(s_bytes), 16) - len(s_bytes))
+    return w_bytes + w_pad_bytes + s_bytes + s_pad_bytes
+
+
+def quant_pack_t2(w_f32: np.ndarray) -> bytes:
+    """Bit-exact mirror of little_vk::pack::quant_t2 + pack_t2_gemm + T2MatrixView layout."""
+    n, k = w_f32.shape
+    kp = align_up(k, 128)
+    nb = kp // 128
+    codes = np.ones((n, kp), dtype=np.uint8)
+    scales_f16 = np.zeros((n, nb), dtype=np.float16)
+
+    for b in range(nb):
+        start = b * 128
+        valid = max(1, min(128, k - start))
+        blk = w_f32[:, start:start + valid]
+        asum = np.sum(np.abs(blk), axis=-1)
+        s16 = (asum / float(valid)).astype(np.float16)
+        scales_f16[:, b] = s16
+        sf = s16.astype(np.float32)
+        safe = np.where(sf > 0.0, sf, 1.0)[:, None]
+        t = np.clip(np.rint(blk / safe), -1.0, 1.0).astype(np.int8)
+        codes[:, start:start + valid] = (t + 1).astype(np.uint8)
+
+    c_blk = codes.reshape(n, nb, 4, 32)
+    packed = (
+        (c_blk[:, :, 0, :] & 3)
+        | ((c_blk[:, :, 1, :] & 3) << 2)
+        | ((c_blk[:, :, 2, :] & 3) << 4)
+        | ((c_blk[:, :, 3, :] & 3) << 6)
+    ).astype(np.uint8)
+
+    p_bytes = packed.tobytes()
+    s_bytes = scales_f16.view(np.uint16).astype("<u2").tobytes()
+    p_pad_bytes = b"\x00" * (align_up(len(p_bytes), 16) - len(p_bytes))
+    s_pad_bytes = b"\x00" * (align_up(len(s_bytes), 16) - len(s_bytes))
+    return p_bytes + p_pad_bytes + s_bytes + s_pad_bytes
+
+
+def export_mei1_cartridge(model: LittleMeiModel, cfg: dict, trie: CompactTrie, out_path: Path) -> int:
+    model.eval()
+    trie_bytes = trie.to_bytes()
+    embed_w = model.embed.weight.detach().float().cpu().numpy()
+    embed_bytes = quant_pack_q8(embed_w)
+
+    def pack_layer_list(layers):
+        chunks = []
+        for blk in layers:
+            for lin in (blk.wq, blk.wk, blk.wv, blk.wo, blk.wg, blk.wu, blk.wd):
+                chunks.append(quant_pack_t2(lin.weight.detach().float().cpu().numpy()))
+        return b"".join(chunks)
+
+    prelude_bytes = pack_layer_list(model.prelude)
+    core_bytes = pack_layer_list(model.core)
+    coda_bytes = pack_layer_list(model.coda)
+
+    rms_list = []
+    for group in (model.prelude, model.core, model.coda):
+        for blk in group:
+            rms_list.append(blk.norm_attn.weight.detach().float().cpu().numpy().astype("<f4"))
+            rms_list.append(blk.norm_ffn.weight.detach().float().cpu().numpy().astype("<f4"))
+    rms_list.append(model.norm_loop.weight.detach().float().cpu().numpy().astype("<f4"))
+    rms_list.append(model.norm_final.weight.detach().float().cpu().numpy().astype("<f4"))
+    rms_bytes = b"".join(arr.tobytes() for arr in rms_list)
+
+    sections = [
+        (0, trie_bytes),
+        (1, embed_bytes),
+        (2, prelude_bytes),
+        (3, core_bytes),
+        (4, coda_bytes),
+        (5, rms_bytes),
+    ]
+
+    first_offset = align_up(128 + len(sections) * 32, ALIGNMENT)
+    entries = []
+    cur = first_offset
+    for sid, payload in sections:
+        crc = zlib.crc32(payload) & 0xFFFFFFFF
+        entries.append((sid, cur, len(payload), crc))
+        cur = align_up(cur + len(payload), ALIGNMENT)
+
+    flags = MEI_FLAGS_LOOP_NORM | MEI_FLAGS_LOOP_INJECT | MEI_FLAGS_Q8_KV_CACHE
+    hdr_body = struct.pack(
+        "<4sHHIIIHHHBBBBBBII",
+        b"MEI1",
+        1,
+        flags,
+        cfg["vocab_size"],
+        cfg["d_model"],
+        cfg["d_ff"],
+        cfg["n_heads"],
+        cfg["n_kv_heads"],
+        cfg["head_dim"],
+        cfg["n_prelude"],
+        cfg["n_core"],
+        cfg["n_coda"],
+        cfg["default_loops"],
+        cfg["max_loops"],
+        0,
+        cfg["context_window"],
+        len(sections),
+    )
+    hdr_body += b"\x00" * (124 - len(hdr_body))
+    hdr_crc = zlib.crc32(hdr_body) & 0xFFFFFFFF
+    header = hdr_body + struct.pack("<I", hdr_crc)
+    assert len(header) == 128
+
+    out = bytearray(cur)
+    out[0:128] = header
+    for i, (sid, off, blen, crc) in enumerate(entries):
+        start = 128 + i * 32
+        out[start:start + 32] = struct.pack("<IIQQII", sid, 0, off, blen, crc, 0)
+    for (_, off, blen, _), (_, payload) in zip(entries, sections):
+        out[off:off + blen] = payload
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(out)
+    return len(out)
+
+
+@torch.no_grad()
+def eval_val_loss(model, val_ds: MeisDataset, cfg: dict, batch_size: int, seq_len: int, device, amp_dtype, n_batches: int = 16):
+    model.eval()
+    rng = np.random.default_rng(1337)
+    total_ce = 0.0
+    total_jepa = 0.0
+    for _ in range(n_batches):
+        toks, masks = val_ds.sample_batch(batch_size, seq_len, rng)
+        toks = toks.to(device, non_blocking=True)
+        masks = masks.to(device, non_blocking=True)
+        x_in = toks[:, :-1]
+        y_tgt = toks[:, 1:]
+        y_msk = masks[:, 1:]
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+            logits, h = model(x_in, return_hidden=True)
+            ce_per_tok = F.cross_entropy(logits.reshape(-1, cfg["vocab_size"]), y_tgt.reshape(-1), reduction="none")
+            loss_ce = (ce_per_tok * y_msk.reshape(-1)).sum() / y_msk.sum().clamp(min=1.0)
+            loss_jepa = torch.tensor(0.0, device=device)
+            if model.enable_jepa and h.size(1) > 2:
+                pred_h = model.jepa_pred(h[:, :-1, :])
+                target_h = h[:, 1:, :].detach()
+                cos_sim = F.cosine_similarity(pred_h.float(), target_h.float(), dim=-1)
+                jepa_msk = y_msk[:, 1:]
+                loss_jepa = ((1.0 - cos_sim) * jepa_msk).sum() / jepa_msk.sum().clamp(min=1.0)
+        total_ce += loss_ce.item()
+        total_jepa += loss_jepa.item()
+    model.train()
+    return total_ce / n_batches, total_jepa / n_batches
+
+
+@torch.no_grad()
+def sanity_chat(model, cfg: dict, trie: CompactTrie, device, prompt: str, max_new_tokens: int = 64) -> str:
+    model.eval()
+    prefix = [TOK_USER] + trie.encode_str(prompt) + [TOK_END, TOK_ASSISTANT]
+    ids = list(prefix)
+    for _ in range(max_new_tokens):
+        x = torch.tensor([ids[-cfg["context_window"]:]], dtype=torch.long, device=device)
+        logits = model(x)
+        nxt = int(torch.argmax(logits[0, -1]).item())
+        if nxt in (TOK_END, TOK_EOS):
+            break
+        ids.append(nxt)
+    return trie.decode_to_string(ids[len(prefix):])
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Train little-mei Looped t2 QAT + LLM-JEPA on CUDA and export MEI1.")
+    ap.add_argument("--arch", default="212m", choices=list(ARCH_CONFIGS.keys()))
+    ap.add_argument("--steps", type=int, default=12000)
+    ap.add_argument("--batch-size", type=int, default=64)
+    ap.add_argument("--seq-len", type=int, default=256)
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--jepa-lambda", type=float, default=0.2)
+    ap.add_argument("--out", default="chat_212m.mei")
+    ap.add_argument("--log-every", type=int, default=200)
+    ap.add_argument("--work-dir", default="./mei_work")
+    ap.add_argument("--seed", type=int, default=20261221)
+    args = ap.parse_args()
+
+    cfg = ARCH_CONFIGS[args.arch]
+    enable_jepa = args.jepa_lambda > 0.0
+    work_dir = Path(args.work_dir).resolve()
+    data_dir = work_dir / "data"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_bf16 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
+    amp_dtype = torch.bfloat16 if use_bf16 else (torch.float16 if torch.cuda.is_available() else torch.float32)
+    print(f"Arch={args.arch} | Device={device} | AMP={amp_dtype} | JEPA={enable_jepa} (lambda={args.jepa_lambda})", flush=True)
+    print(f"Steps={args.steps} | Batch={args.batch_size} | SeqLen={args.seq_len} | LR={args.lr}", flush=True)
+
+    trie = CompactTrie.p0_default()
+    print(f"CompactTrie ready: V={len(trie.vocab)}, nodes={len(trie.nodes)}, edges={len(trie.edges)}, bytes={len(trie.to_bytes())}", flush=True)
+
+    train_meis = work_dir / f"public_chat_train_s{args.seq_len}.meis"
+    val_meis = work_dir / f"public_chat_val_s{args.seq_len}.meis"
+    if train_meis.exists() and val_meis.exists():
+        print(f"Reusing existing MEIS shards: {train_meis}, {val_meis}", flush=True)
+    else:
+        print("Downloading ungated public chat datasets...", flush=True)
+        for fname, url in DATASET_URLS.items():
+            download_if_missing(fname, url, data_dir / fname)
+
+        print("Tokenizing with CompactTrie (V=2,048) into 95/5 MEIS shards...", flush=True)
+        t_tok = time.time()
+        train_toks, train_masks = [], []
+        val_toks, val_masks = [], []
+        n_conv = 0
+        for idx, turns in enumerate(iter_all_conversations(data_dir)):
+            t, m = encode_turns(trie, turns)
+            if not t:
+                continue
+            n_conv += 1
+            if idx % 20 == 0:
+                val_toks.extend(t); val_masks.extend(m)
+            else:
+                train_toks.extend(t); train_masks.extend(m)
+            if n_conv % 50000 == 0:
+                print(f"  tokenized {n_conv} conversations ({len(train_toks)/1e6:.2f}M train toks)...", flush=True)
+        tr_seqs = write_meis_shard(train_meis, args.seq_len, train_toks, train_masks)
+        va_seqs = write_meis_shard(val_meis, args.seq_len, val_toks, val_masks)
+        print(f"Tokenized {n_conv} conversations in {time.time() - t_tok:.1f}s -> train={tr_seqs} seqs, val={va_seqs} seqs", flush=True)
+
+    model = LittleMeiModel(cfg, enable_jepa=enable_jepa).to(device)
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f"Model parameters: {n_params / 1e6:.2f}M", flush=True)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.1)
+    scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
+
+    train_ds = MeisDataset(train_meis)
+    val_ds = MeisDataset(val_meis)
+    rng = np.random.default_rng(args.seed)
+
+    init_val_ce, init_val_jepa = eval_val_loss(model, val_ds, cfg, args.batch_size, args.seq_len, device, amp_dtype)
+    print(f"step      0/{args.steps} | val_loss={init_val_ce:.4f} | val_jepa={init_val_jepa:.4f}", flush=True)
+
+    model.train()
+    t_start = time.time()
+    t_log = t_start
+    warmup = max(1, int(0.05 * args.steps))
+    total_toks_processed = 0
+
+    for step in range(1, args.steps + 1):
+        if step < warmup:
+            lr = args.lr * (step / warmup)
+        else:
+            prog = (step - warmup) / max(1, args.steps - warmup)
+            lr = args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+        for pg in optimizer.param_groups:
+            pg["lr"] = lr
+
+        toks, masks = train_ds.sample_batch(args.batch_size, args.seq_len, rng)
+        toks = toks.to(device, non_blocking=True)
+        masks = masks.to(device, non_blocking=True)
+
+        x_in = toks[:, :-1]
+        y_tgt = toks[:, 1:]
+        y_msk = masks[:, 1:]
+
+        optimizer.zero_grad(set_to_none=True)
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+            logits, h = model(x_in, return_hidden=True)
+            ce_per_tok = F.cross_entropy(logits.reshape(-1, cfg["vocab_size"]), y_tgt.reshape(-1), reduction="none")
+            loss_ce = (ce_per_tok * y_msk.reshape(-1)).sum() / y_msk.sum().clamp(min=1.0)
+
+            loss_jepa = torch.tensor(0.0, device=device)
+            if enable_jepa and h.size(1) > 2:
+                pred_h = model.jepa_pred(h[:, :-1, :])
+                target_h = h[:, 1:, :].detach()
+                cos_sim = F.cosine_similarity(pred_h.float(), target_h.float(), dim=-1)
+                jepa_msk = y_msk[:, 1:]
+                loss_jepa = ((1.0 - cos_sim) * jepa_msk).sum() / jepa_msk.sum().clamp(min=1.0)
+            loss = loss_ce + (args.jepa_lambda * loss_jepa if enable_jepa else 0.0)
+
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        scaler.step(optimizer)
+        scaler.update()
+
+        total_toks_processed += args.batch_size * (args.seq_len - 1)
+
+        if step == 1 or step % args.log_every == 0 or step == args.steps:
+            dt = time.time() - t_log
+            steps_in_win = 1 if step == 1 else (args.log_every if step % args.log_every == 0 else step % args.log_every)
+            toks_per_s = (args.batch_size * (args.seq_len - 1) * steps_in_win) / max(dt, 1e-6)
+            val_ce, val_jepa = eval_val_loss(model, val_ds, cfg, args.batch_size, args.seq_len, device, amp_dtype)
+            print(
+                f"step {step:6d}/{args.steps} | train_loss={loss_ce.item():.4f} | jepa_loss={loss_jepa.item():.4f} "
+                f"| val_loss={val_ce:.4f} | lr={lr:.2e} | {toks_per_s/1e3:.1f}k tok/s",
+                flush=True,
+            )
+            t_log = time.time()
+
+    total_time = time.time() - t_start
+    avg_tok_s = total_toks_processed / max(total_time, 1e-6)
+    print(f"Training complete in {total_time:.1f}s ({total_time/60:.2f} min) | avg {avg_tok_s/1e3:.1f}k tok/s", flush=True)
+
+    out_path = Path(args.out)
+    nbytes = export_mei1_cartridge(model, cfg, trie, out_path)
+    print(f"Exported bit-exact MEI1 cartridge: {out_path} ({nbytes} bytes / {nbytes / (1024 * 1024):.2f} MB)", flush=True)
+
+    print("\n=== 3-Prompt Sanity Chat ===", flush=True)
+    for p in [
+        "Hello! How are you?",
+        "What is a hash map?",
+        "Give me a short tip for learning Rust.",
+    ]:
+        print(f"User:      {p}", flush=True)
+        print(f"Assistant: {sanity_chat(model, cfg, trie, device, p)}\n", flush=True)
+
+
+if __name__ == "__main__":
+    main()
