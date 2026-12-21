@@ -516,10 +516,20 @@ class LittleMeiModel(nn.Module):
                 nn.Linear(d, d, bias=False),
             )
 
-    def forward(self, idx, loops=None, return_hidden=False):
+    def forward(self, idx, loops=None, return_hidden=False, q8_embed: bool = False):
         loops = loops or self.cfg["default_loops"]
         T = idx.shape[1]
-        x = self.embed(idx)
+        if q8_embed:
+            ew = self.embed.weight
+            v, d = ew.shape
+            eb = ew.view(v, -1, 32)
+            s = (eb.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-6)
+            ew_q = ((eb / s).round().clamp(-127.0, 127.0) * s).view(v, d)
+            ew_ste = ew + (ew_q - ew).detach()
+            x = F.embedding(idx, ew_ste)
+        else:
+            ew_ste = self.embed.weight
+            x = self.embed(idx)
         cos = self.rope_cos[:, :, :T, :].to(x.dtype)
         sin = self.rope_sin[:, :, :T, :].to(x.dtype)
         for blk in self.prelude:
@@ -533,7 +543,7 @@ class LittleMeiModel(nn.Module):
         for blk in self.coda:
             x = blk(x, cos, sin)
         h = self.norm_final(x)
-        logits = F.linear(h, self.embed.weight.to(h.dtype))
+        logits = F.linear(h, ew_ste.to(h.dtype))
         if return_hidden:
             return logits, h
         return logits
@@ -774,12 +784,13 @@ def main():
     ap.add_argument("--grad-accum", type=int, default=2)
     ap.add_argument("--seq-len", type=int, default=512)
     ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--lr-resume-warmup", type=int, default=0)
     ap.add_argument("--jepa-lambda", type=float, default=0.1)
     ap.add_argument("--out", default="chat_212m.mei")
     ap.add_argument("--log-every", type=int, default=200)
     ap.add_argument("--val-every", type=int, default=500)
     ap.add_argument("--save-ckpt", default="")
-    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--resume", default="")
     ap.add_argument("--ckpt-every", type=int, default=500)
     ap.add_argument("--work-dir", default="./mei_work")
     ap.add_argument("--seed", type=int, default=20261221)
@@ -850,20 +861,34 @@ def main():
     scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
 
     start_step = 0
+    best_val_loss = float("inf")
+    saved_cursor = None
     ckpt_path = Path(args.save_ckpt) if args.save_ckpt else None
-    if args.resume and ckpt_path is not None and ckpt_path.exists():
-        print(f"Resuming from {ckpt_path} ...", flush=True)
-        state = torch.load(ckpt_path, map_location=device)
+    resume_path = Path(args.resume) if args.resume else None
+    if resume_path is not None and resume_path.exists():
+        print(f"Resuming from {resume_path} ...", flush=True)
+        state = torch.load(resume_path, map_location=device)
         model.load_state_dict(state["model"], strict=False)
         optimizer.load_state_dict(state["optimizer"])
+        if "scaler" in state and state["scaler"] is not None:
+            scaler.load_state_dict(state["scaler"])
         start_step = int(state["step"])
-        print(f"Resumed at step {start_step}", flush=True)
+        best_val_loss = float(state.get("best_val_loss", float("inf")))
+        saved_cursor = state.get("cursor", None)
+        print(f"Resumed at step {start_step} (best_val_loss={best_val_loss:.4f}, cursor={saved_cursor})", flush=True)
 
     train_ds = MeisDataset(train_meis, seed=args.seed + start_step)
+    if saved_cursor is not None and 0 <= int(saved_cursor) < train_ds.num_seqs:
+        train_ds.cursor = int(saved_cursor)
     val_ds = MeisDataset(val_meis, seed=1337)
 
     init_val_ce, init_val_jepa = eval_val_loss(model, val_ds, cfg, args.batch_size, args.seq_len, device, amp_dtype, n_batches=8)
     print(f"step {start_step:6d}/{args.steps} | val_loss={init_val_ce:.4f} | val_jepa={init_val_jepa:.4f}", flush=True)
+    if init_val_ce < best_val_loss:
+        best_val_loss = init_val_ce
+
+    out_path = Path(args.out)
+    best_out_path = out_path.with_name(f"best_{out_path.name}")
 
     model.train()
     t_start = time.time()
@@ -871,17 +896,31 @@ def main():
     warmup = max(1, int(0.05 * args.steps))
     total_toks_processed = 0
     toks_per_step = eff_batch * (args.seq_len - 1)
+    q8_start_step = max(start_step + 1, args.steps - 1000)
 
     for step in range(start_step + 1, args.steps + 1):
-        if step < warmup:
-            lr = args.lr * (step / warmup)
+        if start_step > 0 and args.lr_resume_warmup > 0:
+            rel = step - start_step
+            if rel <= args.lr_resume_warmup:
+                lr = 2e-5 + (args.lr - 2e-5) * (rel / float(args.lr_resume_warmup))
+            else:
+                prog = (rel - args.lr_resume_warmup) / max(1, (args.steps - start_step) - args.lr_resume_warmup)
+                min_lr = min(1.5e-5, args.lr * 0.125)
+                lr = min_lr + (args.lr - min_lr) * 0.5 * (1.0 + math.cos(math.pi * prog))
         else:
-            prog = (step - warmup) / max(1, args.steps - warmup)
-            lr = args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+            if step < warmup:
+                lr = args.lr * (step / warmup)
+            else:
+                prog = (step - warmup) / max(1, args.steps - warmup)
+                lr = args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
         for pg in optimizer.param_groups:
             pg["lr"] = lr
 
-        cur_jepa_lambda = scheduled_jepa_lambda(step, args.steps, args.jepa_lambda) if enable_jepa else 0.0
+        if start_step > 0:
+            cur_jepa_lambda = args.jepa_lambda if enable_jepa else 0.0
+        else:
+            cur_jepa_lambda = scheduled_jepa_lambda(step, args.steps, args.jepa_lambda) if enable_jepa else 0.0
+        use_q8_embed = step >= q8_start_step
         optimizer.zero_grad(set_to_none=True)
 
         last_ce = None
@@ -894,11 +933,12 @@ def main():
             x_in = toks[:, :-1]
             y_tgt = toks[:, 1:]
             y_msk = masks[:, 1:]
+            ce_w = torch.where(y_tgt == TOK_END, y_msk * 1.5, y_msk)
 
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-                logits, h = model(x_in, return_hidden=True)
+                logits, h = model(x_in, return_hidden=True, q8_embed=use_q8_embed)
                 ce_per_tok = F.cross_entropy(logits.reshape(-1, cfg["vocab_size"]), y_tgt.reshape(-1), reduction="none")
-                loss_ce = (ce_per_tok * y_msk.reshape(-1)).sum() / y_msk.sum().clamp(min=1.0)
+                loss_ce = (ce_per_tok * ce_w.reshape(-1)).sum() / ce_w.sum().clamp(min=1.0)
 
                 loss_jepa = torch.zeros((), device=device, dtype=torch.float32)
                 if cur_jepa_lambda > 0.0 and h.size(1) > 2:
@@ -930,6 +970,11 @@ def main():
             if need_val:
                 val_ce, _ = eval_val_loss(model, val_ds, cfg, args.batch_size, args.seq_len, device, amp_dtype, n_batches=8)
                 val_str = f" | val_loss={val_ce:.4f}"
+                if val_ce < best_val_loss:
+                    best_val_loss = val_ce
+                    export_mei1_cartridge(model, cfg, trie, best_out_path)
+                    model.train()
+                    val_str += " [best]"
             print(
                 f"step {step:6d}/{args.steps} | train_loss={last_ce.item():.4f} | jepa_loss={last_jepa.item():.4f} "
                 f"(lam={cur_jepa_lambda:.3f}){val_str} | lr={lr:.2e} | {toks_per_s/1e3:.1f}k tok/s",
@@ -939,14 +984,24 @@ def main():
 
         if ckpt_path is not None and (step % args.ckpt_every == 0 or step == args.steps):
             ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-            torch.save({"step": step, "arch": args.arch, "model": model.state_dict(), "optimizer": optimizer.state_dict()}, ckpt_path)
-            print(f"  [saved ckpt] {ckpt_path} (step {step})", flush=True)
+            torch.save(
+                {
+                    "step": step,
+                    "arch": args.arch,
+                    "model": model.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                    "scaler": scaler.state_dict(),
+                    "best_val_loss": best_val_loss,
+                    "cursor": train_ds.cursor,
+                },
+                ckpt_path,
+            )
+            print(f"  [saved ckpt] {ckpt_path} (step {step}, best_val={best_val_loss:.4f})", flush=True)
 
     total_time = time.time() - t_start
     avg_tok_s = total_toks_processed / max(total_time, 1e-6)
     print(f"Training complete in {total_time:.1f}s ({total_time/60:.2f} min) | avg {avg_tok_s/1e3:.1f}k tok/s", flush=True)
 
-    out_path = Path(args.out)
     nbytes = export_mei1_cartridge(model, cfg, trie, out_path)
     print(f"Exported bit-exact MEI1 cartridge: {out_path} ({nbytes} bytes / {nbytes / (1024 * 1024):.2f} MB)", flush=True)
 
