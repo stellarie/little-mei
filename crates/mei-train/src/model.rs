@@ -13,12 +13,11 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Cursor, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use little_vk::host::{VkBuf, VkCtx};
+use little_vk::host::{VkBuf, VkCmd, VkCtx};
 use little_vk::ops::{
-    record_axpy, record_gemm_bw_dw, record_gemm_bw_dx, record_gemm_f32, record_swiglu,
-    record_swiglu_bw, record_t2_qat_quant,
+    ceil_div, record_axpy, record_gemm_bw_dw, record_gemm_bw_dx, record_gemm_f32, record_swiglu,
+    record_swiglu_bw, record_t2_qat_quant, LionSlimPush, RmsNormPush, SoftmaxCePush,
 };
-use little_vk::optim::{DeviceSlimOptim, ParamSpec};
 use little_vk::pack::{f16_to_f32, pack_t2_gemm, quant_q8, quant_t2, Q8_BLOCK, T2_BLOCK};
 use little_vk::shaders::ShaderLib;
 use mei_core::format::{
@@ -28,7 +27,283 @@ use mei_core::{
     CompactTrie, MeiCartridgeRef, MeiConfig, MeiFlags, PackedShard, SectionId, TOK_EOS, VOCAB_SIZE,
 };
 
+use crate::blt_corpus::{prepare_batch_from_u16, PreparedBatch};
 use crate::shard::ShardSource;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EmbedRowsPush {
+    h: u32,
+    ldemb: u32,
+    ldx: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EmbedScatterPush {
+    k: u32,
+    ldx: u32,
+    lde: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RmsNormBwDxPush {
+    kq: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AttnTrainPush {
+    m: u32,
+    t: u32,
+    h: u32,
+    hd: u32,
+    ld: u32,
+    ldy: u32,
+    scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ScalePush {
+    n: u32,
+    a: f32,
+}
+
+fn record_scale(
+    cmd: &VkCmd<'_>,
+    shaders: &mut ShaderLib<'_>,
+    x: &VkBuf<'_>,
+    n: u32,
+    a: f32,
+) -> Result<(), String> {
+    let pipe = shaders.get("scale")?;
+    let push = ScalePush { n, a };
+    cmd.dispatch(pipe, &[x], None, Some(&push), ceil_div(n, 256), 1, 1)
+}
+
+fn record_copy(
+    cmd: &VkCmd<'_>,
+    shaders: &mut ShaderLib<'_>,
+    src: &VkBuf<'_>,
+    dst: &VkBuf<'_>,
+    n: u32,
+) -> Result<(), String> {
+    record_scale(cmd, shaders, dst, n, 0.0)?;
+    cmd.barrier()?;
+    record_axpy(cmd, shaders, src, dst, n, 1.0)
+}
+
+fn record_embed_rows(
+    cmd: &VkCmd<'_>,
+    shaders: &mut ShaderLib<'_>,
+    emb: &VkBuf<'_>,
+    tok: &VkBuf<'_>,
+    x: &VkBuf<'_>,
+    m: u32,
+    d: u32,
+) -> Result<(), String> {
+    let pipe = shaders.get("embed_rows")?;
+    let push = EmbedRowsPush {
+        h: d,
+        ldemb: d,
+        ldx: d,
+    };
+    cmd.dispatch(pipe, &[emb, tok, x], None, Some(&push), ceil_div(d, 64), m, 1)
+}
+
+fn record_embed_scatter(
+    cmd: &VkCmd<'_>,
+    shaders: &mut ShaderLib<'_>,
+    dx: &VkBuf<'_>,
+    rows: &VkBuf<'_>,
+    ofs: &VkBuf<'_>,
+    de: &VkBuf<'_>,
+    v: u32,
+    d: u32,
+) -> Result<(), String> {
+    let pipe = shaders.get("embed_scatter")?;
+    let push = EmbedScatterPush {
+        k: d,
+        ldx: d,
+        lde: d,
+    };
+    cmd.dispatch(
+        pipe,
+        &[dx, rows, ofs, de],
+        None,
+        Some(&push),
+        ceil_div(d, 64),
+        v,
+        1,
+    )
+}
+
+fn record_rmsnorm(
+    cmd: &VkCmd<'_>,
+    shaders: &mut ShaderLib<'_>,
+    x: &VkBuf<'_>,
+    g: &VkBuf<'_>,
+    o: &VkBuf<'_>,
+    dummy: &VkBuf<'_>,
+    m: u32,
+    d: u32,
+) -> Result<(), String> {
+    let pipe = shaders.get("rmsnorm")?;
+    let push = RmsNormPush {
+        kq: d / 4,
+        eps: 1e-5,
+        kpq: d / 4,
+        pad: 0,
+    };
+    cmd.dispatch(pipe, &[x, g, o, dummy, dummy, dummy], None, Some(&push), m, 1, 1)
+}
+
+fn record_rmsnorm_bw_dx(
+    cmd: &VkCmd<'_>,
+    shaders: &mut ShaderLib<'_>,
+    x: &VkBuf<'_>,
+    g: &VkBuf<'_>,
+    dy: &VkBuf<'_>,
+    dx: &VkBuf<'_>,
+    rinv: &VkBuf<'_>,
+    m: u32,
+    d: u32,
+) -> Result<(), String> {
+    let pipe = shaders.get("rmsnorm_bw_dx")?;
+    let push = RmsNormBwDxPush {
+        kq: d / 4,
+        eps: 1e-5,
+    };
+    cmd.dispatch(pipe, &[x, g, dy, dx, rinv], None, Some(&push), m, 1, 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_attn_fwd(
+    cmd: &VkCmd<'_>,
+    shaders: &mut ShaderLib<'_>,
+    qkv: &VkBuf<'_>,
+    y: &VkBuf<'_>,
+    lse: &VkBuf<'_>,
+    b: u32,
+    t: u32,
+    h: u32,
+    hd: u32,
+) -> Result<(), String> {
+    let pipe = shaders.get("attn_fwd")?;
+    let push = AttnTrainPush {
+        m: b * t,
+        t,
+        h,
+        hd,
+        ld: h * hd + 2 * hd,
+        ldy: h * hd,
+        scale: 1.0 / (hd as f32).sqrt(),
+    };
+    cmd.dispatch(pipe, &[qkv, y, lse], None, Some(&push), ceil_div(t, 64), h, b)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_attn_bw(
+    cmd: &VkCmd<'_>,
+    shaders: &mut ShaderLib<'_>,
+    qkv: &VkBuf<'_>,
+    dy: &VkBuf<'_>,
+    lse: &VkBuf<'_>,
+    c: &VkBuf<'_>,
+    dqkv: &VkBuf<'_>,
+    b: u32,
+    t: u32,
+    h: u32,
+    hd: u32,
+) -> Result<(), String> {
+    let push = AttnTrainPush {
+        m: b * t,
+        t,
+        h,
+        hd,
+        ld: h * hd + 2 * hd,
+        ldy: h * hd,
+        scale: 1.0 / (hd as f32).sqrt(),
+    };
+    let row_pipe = shaders.get("attn_bw_row")?;
+    cmd.dispatch(
+        row_pipe,
+        &[qkv, dy, lse, c, dqkv],
+        None,
+        Some(&push),
+        ceil_div(t, 64),
+        h,
+        b,
+    )?;
+    cmd.barrier()?;
+    let col_pipe = shaders.get("attn_bw_col")?;
+    cmd.dispatch(
+        col_pipe,
+        &[qkv, dy, lse, c, dqkv],
+        None,
+        Some(&push),
+        ceil_div(t, 32),
+        b,
+        1,
+    )
+}
+
+fn record_softmax_ce(
+    cmd: &VkCmd<'_>,
+    shaders: &mut ShaderLib<'_>,
+    logits: &VkBuf<'_>,
+    tgt: &VkBuf<'_>,
+    loss: &VkBuf<'_>,
+    m: u32,
+    v: u32,
+    scale: f32,
+) -> Result<(), String> {
+    let pipe = shaders.get("softmax_ce")?;
+    let push = SoftmaxCePush {
+        v,
+        ldl: v,
+        scale,
+        valid_v: v,
+    };
+    cmd.dispatch(pipe, &[logits, tgt, loss], None, Some(&push), m, 1, 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_lion_slim(
+    cmd: &VkCmd<'_>,
+    shaders: &mut ShaderLib<'_>,
+    param: &VkBuf<'_>,
+    grad: &VkBuf<'_>,
+    mq: &VkBuf<'_>,
+    msc: &VkBuf<'_>,
+    n: u32,
+    lr: f32,
+    wd: f32,
+) -> Result<(), String> {
+    let pipe = shaders.get("lion_slim")?;
+    let push = LionSlimPush {
+        n,
+        lr,
+        wd,
+        scale: 1.0,
+        b1: 0.9,
+        b2: 0.99,
+        pad0: 0,
+        pad1: 0,
+    };
+    cmd.dispatch(
+        pipe,
+        &[param, grad, mq, msc],
+        None,
+        Some(&push),
+        ceil_div(n, 128),
+        1,
+        1,
+    )
+}
 
 fn read_into_offset(
     ctx: &VkCtx,
@@ -72,6 +347,9 @@ pub struct TrainConfig {
     pub n_core: usize,
     pub n_coda: usize,
     pub n_loops: usize,
+    /// Number of trailing core loops to backpropagate through (`0` = full BPTT across all loops,
+    /// `1` = run early core loops forward-only / no-grad and backprop only through final loop).
+    pub loop_bptt: usize,
     pub seq_len: usize,
     pub batch_size: usize,
 }
@@ -84,13 +362,50 @@ impl TrainConfig {
             d_model: 128,           // multiple of T2_BLOCK (128) & 64
             d_ff: 256,              // multiple of T2_BLOCK (128) & 64
             n_heads: 4,             // head_dim = 32
-            n_kv_heads: 2,          // kv_dim = 64 (multiple of 64)
+            n_kv_heads: 1,          // MQA: kv_dim = 32 (fused qkv_dim = 192, multiple of 64)
             n_prelude: 1,
             n_core: 1,
             n_coda: 1,
             n_loops: 2,
+            loop_bptt: 0,
             seq_len: 128,
             batch_size: 2, // M = 256 (multiple of 64)
+        }
+    }
+
+    /// 6.88M high-throughput BLT chat specialist (`d=384, f=1024, n_heads=6, n_kv_heads=1, hd=64, 1+2+1, 2 loops`).
+    pub const fn blt_fast() -> Self {
+        Self {
+            vocab_size: VOCAB_SIZE, // 2048
+            d_model: 384,           // 3 * T2_BLOCK (128)
+            d_ff: 1024,             // 8 * T2_BLOCK (128)
+            n_heads: 6,
+            n_kv_heads: 1, // MQA: kv_dim = 64 (fused qkv_dim = 512, multiple of 64)
+            n_prelude: 1,
+            n_core: 2,
+            n_coda: 1,
+            n_loops: 2,
+            loop_bptt: 1,
+            seq_len: 128,
+            batch_size: 16, // M = 2048 (tunable up to 32 -> M = 4096)
+        }
+    }
+
+    /// 18.75M compact BLT chat specialist (`d=512, f=1536, n_heads=8, n_kv_heads=1, hd=64, 1+4+1, 2 loops`).
+    pub const fn blt_compact() -> Self {
+        Self {
+            vocab_size: VOCAB_SIZE, // 2048
+            d_model: 512,
+            d_ff: 1536,
+            n_heads: 8,
+            n_kv_heads: 1, // MQA: kv_dim = 64 (fused qkv_dim = 640, multiple of 64)
+            n_prelude: 1,
+            n_core: 4,
+            n_coda: 1,
+            n_loops: 2,
+            loop_bptt: 1,
+            seq_len: 128,
+            batch_size: 8, // M = 1024 (tunable up to 32 -> M = 4096)
         }
     }
 
@@ -107,13 +422,14 @@ impl TrainConfig {
             d_model: 1024,
             d_ff: 3072,
             n_heads: 16,
-            n_kv_heads: 1, // MQA: kv_dim = 64
+            n_kv_heads: 1, // MQA: kv_dim = 64 (fused qkv_dim = 1152, multiple of 64)
             n_prelude: 1,
             n_core: 7,
             n_coda: 1,
             n_loops: 2,
+            loop_bptt: 1,
             seq_len: 128,
-            batch_size: 1, // M = 128 (multiple of 64), keeps VRAM ~1.05 GB & Host RSS <= 100 MB
+            batch_size: 1, // M = 128 (multiple of 64), keeps VRAM < 1 GiB
         }
     }
 
@@ -211,36 +527,7 @@ fn rmsnorm_fwd(x: &[f32], out: &mut [f32], inv_rms: &mut [f32], rows: usize, d: 
     }
 }
 
-fn rmsnorm_bwd(
-    x: &[f32],
-    inv_rms: &[f32],
-    dout: &[f32],
-    dx: &mut [f32],
-    rows: usize,
-    d: usize,
-    accum: bool,
-) {
-    let inv_d = 1.0 / d as f32;
-    for r in 0..rows {
-        let base = r * d;
-        let inv = inv_rms[r];
-        let mut dot = 0.0f32;
-        for c in 0..d {
-            dot += dout[base + c] * x[base + c];
-        }
-        let coeff = dot * inv * inv * inv * inv_d;
-        for c in 0..d {
-            let g = dout[base + c] * inv - x[base + c] * coeff;
-            if accum {
-                dx[base + c] += g;
-            } else {
-                dx[base + c] = g;
-            }
-        }
-    }
-}
-
-/// Causal GQA/MQA multi-head self-attention forward.
+/// Causal GQA/MQA multi-head self-attention forward (used by CPU MEI1 round-trip verifier).
 /// `q, out`: `[B, T, D]` (`D = H * Dh`); `k, v`: `[B, T, KV_H * Dh]`; `probs`: `[B, H, T, T]`.
 #[allow(clippy::too_many_arguments)]
 fn causal_attn_fwd(
@@ -307,155 +594,51 @@ fn causal_attn_fwd(
     }
 }
 
-/// Causal GQA/MQA multi-head self-attention backward.
-#[allow(clippy::too_many_arguments)]
-fn causal_attn_bwd(
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
-    probs: &[f32],
-    dout: &[f32],
-    dq: &mut [f32],
-    dk: &mut [f32],
-    dv: &mut [f32],
-    b: usize,
-    t: usize,
-    h: usize,
-    kv_h_count: usize,
-    dh: usize,
-) {
-    let d = h * dh;
-    let kv_dim = kv_h_count * dh;
-    let scale = 1.0 / (dh as f32).sqrt();
-    dq.fill(0.0);
-    dk.fill(0.0);
-    dv.fill(0.0);
-    let mut dp = vec![0.0f32; t];
-    for bi in 0..b {
-        for hi in 0..h {
-            let kv_h = hi * kv_h_count / h;
-            let h_off = hi * dh;
-            let kv_off = kv_h * dh;
-            let p_base = (bi * h + hi) * t * t;
-            for i in 0..t {
-                let o_off = (bi * t + i) * d + h_off;
-                let q_off = o_off;
-                let row_p = p_base + i * t;
-                let mut dot_p_dp = 0.0f32;
-                for j in 0..=i {
-                    let p = probs[row_p + j];
-                    let v_off = (bi * t + j) * kv_dim + kv_off;
-                    let mut g = 0.0f32;
-                    for c in 0..dh {
-                        let go = dout[o_off + c];
-                        dv[v_off + c] += p * go;
-                        g += go * v[v_off + c];
-                    }
-                    dp[j] = g;
-                    dot_p_dp += p * g;
-                }
-                for j in 0..=i {
-                    let p = probs[row_p + j];
-                    let ds = p * (dp[j] - dot_p_dp) * scale;
-                    let k_off = (bi * t + j) * kv_dim + kv_off;
-                    for c in 0..dh {
-                        dq[q_off + c] += ds * k[k_off + c];
-                        dk[k_off + c] += ds * q[q_off + c];
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Masked next-token cross-entropy loss & accuracy (computes `dlogits` in-place in `logits`).
-fn masked_softmax_ce_inplace(
-    logits: &mut [f32],
-    tokens: &[u16],
-    masks: &[u8],
-    b: usize,
-    t: usize,
-    v: usize,
-) -> (f64, f64, usize) {
-    let mut active = 0usize;
-    for bi in 0..b {
-        for ti in 0..(t - 1) {
-            if masks[bi * t + ti + 1] != 0 {
-                active += 1;
-            }
-        }
-    }
-    if active == 0 {
-        logits.fill(0.0);
-        return (0.0, 0.0, 0);
-    }
-    let inv_active = 1.0 / active as f32;
-    let mut total_loss = 0.0f64;
-    let mut correct = 0usize;
-
-    for bi in 0..b {
-        for ti in 0..t {
-            let row = (bi * t + ti) * v;
-            let is_active = ti + 1 < t && masks[bi * t + ti + 1] != 0;
-            if !is_active {
-                logits[row..row + v].fill(0.0);
-                continue;
-            }
-            let target = tokens[bi * t + ti + 1] as usize;
-            let slice = &mut logits[row..row + v];
-
-            let mut max_v = f32::NEG_INFINITY;
-            let mut argmax = 0usize;
-            for (k, &val) in slice.iter().enumerate() {
-                if val > max_v {
-                    max_v = val;
-                    argmax = k;
-                }
-            }
-            if argmax == target {
-                correct += 1;
-            }
-
-            let mut sum_e = 0.0f32;
-            for k in 0..v {
-                let e = (slice[k] - max_v).exp();
-                slice[k] = e;
-                sum_e += e;
-            }
-            let inv_sum = 1.0 / sum_e;
-            let p_target = (slice[target] * inv_sum).max(1e-12);
-            total_loss += -(p_target as f64).ln();
-
-            for k in 0..v {
-                let p = slice[k] * inv_sum;
-                let g = if k == target { p - 1.0 } else { p };
-                slice[k] = g * inv_active;
-            }
-        }
-    }
-
-    (
-        total_loss / active as f64,
-        correct as f64 / active as f64,
-        active,
-    )
-}
-
 /// Device-resident FP32 master weights and gradients for one unique transformer block.
-struct LayerBufs<'a> {
-    wq: VkBuf<'a>,
-    wk: VkBuf<'a>,
-    wv: VkBuf<'a>,
-    wo: VkBuf<'a>,
-    w1: VkBuf<'a>, // [2*F, D] (top F = wg, bottom F = wu)
-    w2: VkBuf<'a>, // [D, F] (wd)
+struct SlimParam<'a> {
+    w: VkBuf<'a>,
+    dw: VkBuf<'a>,
+    mq: VkBuf<'a>,
+    msc: VkBuf<'a>,
+    len: u32,
+    decay: bool,
+}
 
-    dwq: VkBuf<'a>,
-    dwk: VkBuf<'a>,
-    dwv: VkBuf<'a>,
-    dwo: VkBuf<'a>,
-    dw1: VkBuf<'a>,
-    dw2: VkBuf<'a>,
+impl<'a> SlimParam<'a> {
+    fn alloc(
+        ctx: &'a VkCtx,
+        init: &[f32],
+        name: &str,
+        decay: bool,
+    ) -> Result<(Self, u64), String> {
+        let len = init.len() as u32;
+        let w = ctx.alloc_slice(init, &format!("mei.{name}"))?;
+        let dw = ctx.alloc_zeros((len as u64) * 4, &format!("mei.d{name}"))?;
+        let n_blocks = ceil_div(len, 128) as u64;
+        let mq_bytes = n_blocks * 128;
+        let msc_bytes = n_blocks * 4;
+        let mq = ctx.alloc_zeros(mq_bytes, &format!("mei.mq.{name}"))?;
+        let msc = ctx.alloc_zeros(msc_bytes, &format!("mei.msc.{name}"))?;
+        Ok((
+            Self {
+                w,
+                dw,
+                mq,
+                msc,
+                len,
+                decay,
+            },
+            mq_bytes + msc_bytes,
+        ))
+    }
+}
+
+struct LayerBufs<'a> {
+    /// Fused `[Wq; Wk; Wv]` with shape `[D + 2*kv_dim, D]`.
+    wqkv: SlimParam<'a>,
+    wo: SlimParam<'a>,
+    w1: SlimParam<'a>, // [2*F, D] (top F = wg, bottom F = wu)
+    w2: SlimParam<'a>, // [D, F] (wd)
 }
 
 /// Streaming IEEE 802.3 CRC32 (matches `mei_core::format::crc32`).
@@ -540,20 +723,18 @@ pub struct LoopedT2Trainer<'a> {
     pub cfg: TrainConfig,
     ctx: &'a VkCtx,
     shaders: ShaderLib<'a>,
-    optim: DeviceSlimOptim<'a>,
+    optim_state_bytes: u64,
     dummy: VkBuf<'a>,
+    ones_d: VkBuf<'a>,
 
-    // Tied embedding weights & gradient
-    embed: VkBuf<'a>,
-    dembed: VkBuf<'a>,
+    // Tied embedding weights, gradient & Lion slim state
+    embed: SlimParam<'a>,
 
     // Unique layers: [0..n_prelude] prelude, [n_prelude..n_prelude+n_core] core, [..] coda
     layers: Vec<LayerBufs<'a>>,
 
     // Single shared t2 STE QAT shadow layer on GPU (reused across all layers to minimize VRAM)
-    wq_q: VkBuf<'a>,
-    wk_q: VkBuf<'a>,
-    wv_q: VkBuf<'a>,
+    wqkv_q: VkBuf<'a>,
     wo_q: VkBuf<'a>,
     w1_q: VkBuf<'a>,
     w2_q: VkBuf<'a>,
@@ -564,48 +745,36 @@ pub struct LoopedT2Trainer<'a> {
     // Pre-loop-injection states for lp >= 1 (size = n_loops.saturating_sub(1))
     x_pre_loop: Vec<VkBuf<'a>>,
 
+    // GPU batch input & loss buffers
+    tok_buf: VkBuf<'a>,
+    tgt_buf: VkBuf<'a>,
+    loss_buf: VkBuf<'a>,
+    scatter_rows_buf: VkBuf<'a>,
+    scatter_ofs_buf: VkBuf<'a>,
+
     // O(1) inner-layer GPU scratch buffers
     xn_buf: VkBuf<'a>,
-    q_buf: VkBuf<'a>,
-    k_buf: VkBuf<'a>,
-    v_buf: VkBuf<'a>,
+    qkv_buf: VkBuf<'a>,
+    lse_buf: VkBuf<'a>,
+    c_buf: VkBuf<'a>,
     ctx_buf: VkBuf<'a>,
-    attn_out_buf: VkBuf<'a>,
     gu_buf: VkBuf<'a>,
     act_buf: VkBuf<'a>,
-    mlp_out_buf: VkBuf<'a>,
     logits_buf: VkBuf<'a>,
+    rinv_buf: VkBuf<'a>,
 
     // Backward GPU scratch
-    dlogits_buf: VkBuf<'a>,
     dx_cur: VkBuf<'a>,
     dx_tmp: VkBuf<'a>,
+    dx_norm_tmp: VkBuf<'a>,
     dx_orig: VkBuf<'a>,
     dact_buf: VkBuf<'a>,
     dgu_buf: VkBuf<'a>,
-    dq_buf: VkBuf<'a>,
-    dk_buf: VkBuf<'a>,
-    dv_buf: VkBuf<'a>,
+    dqkv_buf: VkBuf<'a>,
     dctx_buf: VkBuf<'a>,
 
-    // Host scratch (reused across steps to keep Peak Host RSS <= 100 MB)
-    h_embed: Vec<f32>,
-    h_dembed: Vec<f32>,
-    h_x: Vec<f32>,
-    h_x_orig: Vec<f32>,
-    h_xn: Vec<f32>,
-    h_inv_rms: Vec<f32>,
-    h_q: Vec<f32>,
-    h_k: Vec<f32>,
-    h_v: Vec<f32>,
-    h_probs: Vec<f32>,
-    h_ctx: Vec<f32>,
-    h_logits: Vec<f32>,
-    h_dx: Vec<f32>,
-    h_dx_in: Vec<f32>,
-    h_dq: Vec<f32>,
-    h_dk: Vec<f32>,
-    h_dv: Vec<f32>,
+    // Tiny host loss readback buffer (`M * 4` bytes = 4-16 KB)
+    h_loss: Vec<f32>,
 }
 
 impl<'a> LoopedT2Trainer<'a> {
@@ -615,14 +784,44 @@ impl<'a> LoopedT2Trainer<'a> {
         cfg: TrainConfig,
         seed: u64,
     ) -> Result<Self, String> {
-        let shaders = ShaderLib::load(ctx, vulkan_root)?;
+        if cfg.n_kv_heads != 1 {
+            return Err(format!(
+                "GPU-resident attn_train.comp requires MQA (n_kv_heads=1), got {}",
+                cfg.n_kv_heads
+            ));
+        }
+        let mut shaders = ShaderLib::load(ctx, vulkan_root)?;
+        // Pre-warm all training pipelines once so step timing has zero shader compile stalls
+        for name in [
+            "embed_rows",
+            "embed_scatter",
+            "rmsnorm",
+            "rmsnorm_bw_dx",
+            "t2_qat_quant",
+            "gemm_f32_b64x64_t8",
+            "gemm_bw_dx_b64x64_t8",
+            "gemm_bw_dw_b64x64_t8",
+            "gemm_bw_dw_accum_b64x64_t8",
+            "attn_fwd",
+            "attn_bw_row",
+            "attn_bw_col",
+            "act_swiglu",
+            "act_swiglu_bw",
+            "softmax_ce",
+            "axpy",
+            "scale",
+            "lion_slim",
+        ] {
+            let _ = shaders.get(name)?;
+        }
+
         let mut rng = XorShift64::new(seed);
 
         let v = cfg.vocab_size;
         let d = cfg.d_model;
         let f = cfg.d_ff;
         let kv_dim = cfg.kv_dim();
-        let t = cfg.seq_len;
+        let qkv_dim = d + 2 * kv_dim;
         let m = cfg.m();
         let total_layers = cfg.total_layers();
         let eff_layers = cfg.effective_layers();
@@ -631,64 +830,31 @@ impl<'a> LoopedT2Trainer<'a> {
         let s_lin = (1.0 / (d as f32).sqrt()) * 0.7;
         let s_down = (1.0 / (f as f32).sqrt()) * 0.5;
 
-        // Reusable init scratch buffer (bounded by max single weight tensor, e.g. 24 MB for 100M w1)
-        let max_init_len = (v * d).max(2 * f * d);
+        let max_init_len = (v * d).max(2 * f * d).max(qkv_dim * d);
         let mut init_buf = vec![0.0f32; max_init_len];
 
+        let mut optim_state_bytes = 0u64;
         rng.fill_uniform_sym(&mut init_buf[..v * d], s_emb);
-        let embed = ctx.alloc_slice(&init_buf[..v * d], "mei.embed")?;
-        let dembed = ctx.alloc_zeros((v * d * 4) as u64, "mei.dembed")?;
+        let (embed, eb) = SlimParam::alloc(ctx, &init_buf[..v * d], "embed", false)?;
+        optim_state_bytes += eb;
 
         let mut layers = Vec::with_capacity(total_layers);
-        let mut specs = Vec::with_capacity(1 + total_layers * 6);
-        specs.push(ParamSpec {
-            name: "embed".into(),
-            len: (v * d) as u32,
-            decay: false,
-        });
-
         for li in 0..total_layers {
-            rng.fill_uniform_sym(&mut init_buf[..d * d], s_lin);
-            let wq = ctx.alloc_slice(&init_buf[..d * d], &format!("mei.l{li}.wq"))?;
-            rng.fill_uniform_sym(&mut init_buf[..kv_dim * d], s_lin);
-            let wk = ctx.alloc_slice(&init_buf[..kv_dim * d], &format!("mei.l{li}.wk"))?;
-            rng.fill_uniform_sym(&mut init_buf[..kv_dim * d], s_lin);
-            let wv = ctx.alloc_slice(&init_buf[..kv_dim * d], &format!("mei.l{li}.wv"))?;
+            rng.fill_uniform_sym(&mut init_buf[..qkv_dim * d], s_lin);
+            let (wqkv, b0) = SlimParam::alloc(ctx, &init_buf[..qkv_dim * d], &format!("l{li}.wqkv"), true)?;
             rng.fill_uniform_sym(&mut init_buf[..d * d], s_down);
-            let wo = ctx.alloc_slice(&init_buf[..d * d], &format!("mei.l{li}.wo"))?;
+            let (wo, b1) = SlimParam::alloc(ctx, &init_buf[..d * d], &format!("l{li}.wo"), true)?;
             rng.fill_uniform_sym(&mut init_buf[..2 * f * d], s_lin);
-            let w1 = ctx.alloc_slice(&init_buf[..2 * f * d], &format!("mei.l{li}.w1"))?;
+            let (w1, b2) = SlimParam::alloc(ctx, &init_buf[..2 * f * d], &format!("l{li}.w1"), true)?;
             rng.fill_uniform_sym(&mut init_buf[..d * f], s_down);
-            let w2 = ctx.alloc_slice(&init_buf[..d * f], &format!("mei.l{li}.w2"))?;
-
-            let dwq = ctx.alloc_zeros((d * d * 4) as u64, &format!("mei.l{li}.dwq"))?;
-            let dwk = ctx.alloc_zeros((kv_dim * d * 4) as u64, &format!("mei.l{li}.dwk"))?;
-            let dwv = ctx.alloc_zeros((kv_dim * d * 4) as u64, &format!("mei.l{li}.dwv"))?;
-            let dwo = ctx.alloc_zeros((d * d * 4) as u64, &format!("mei.l{li}.dwo"))?;
-            let dw1 = ctx.alloc_zeros((2 * f * d * 4) as u64, &format!("mei.l{li}.dw1"))?;
-            let dw2 = ctx.alloc_zeros((d * f * 4) as u64, &format!("mei.l{li}.dw2"))?;
-
-            specs.push(ParamSpec { name: format!("l{li}.wq"), len: (d * d) as u32, decay: true });
-            specs.push(ParamSpec { name: format!("l{li}.wk"), len: (kv_dim * d) as u32, decay: true });
-            specs.push(ParamSpec { name: format!("l{li}.wv"), len: (kv_dim * d) as u32, decay: true });
-            specs.push(ParamSpec { name: format!("l{li}.wo"), len: (d * d) as u32, decay: true });
-            specs.push(ParamSpec { name: format!("l{li}.w1"), len: (2 * f * d) as u32, decay: true });
-            specs.push(ParamSpec { name: format!("l{li}.w2"), len: (d * f) as u32, decay: true });
-
-            layers.push(LayerBufs {
-                wq, wk, wv, wo, w1, w2,
-                dwq, dwk, dwv, dwo, dw1, dw2,
-            });
+            let (w2, b3) = SlimParam::alloc(ctx, &init_buf[..d * f], &format!("l{li}.w2"), true)?;
+            optim_state_bytes += b0 + b1 + b2 + b3;
+            layers.push(LayerBufs { wqkv, wo, w1, w2 });
         }
         drop(init_buf);
 
-        // Slim 8-bit 1-moment Lion optimizer (~1.03125 B/param)
-        let optim = DeviceSlimOptim::new(ctx, specs, 0.01, 0.9, 0.99)?;
-
         // Single shared QAT shadow layer on GPU
-        let wq_q = ctx.alloc_zeros((d * d * 4) as u64, "mei.wq_q")?;
-        let wk_q = ctx.alloc_zeros((kv_dim * d * 4) as u64, "mei.wk_q")?;
-        let wv_q = ctx.alloc_zeros((kv_dim * d * 4) as u64, "mei.wv_q")?;
+        let wqkv_q = ctx.alloc_zeros((qkv_dim * d * 4) as u64, "mei.wqkv_q")?;
         let wo_q = ctx.alloc_zeros((d * d * 4) as u64, "mei.wo_q")?;
         let w1_q = ctx.alloc_zeros((2 * f * d * 4) as u64, "mei.w1_q")?;
         let w2_q = ctx.alloc_zeros((d * f * 4) as u64, "mei.w2_q")?;
@@ -707,88 +873,82 @@ impl<'a> LoopedT2Trainer<'a> {
         }
 
         let dummy = ctx.alloc_zeros(64, "mei.dummy")?;
+        let ones = vec![1.0f32; d];
+        let ones_d = ctx.alloc_slice(&ones, "mei.ones_d")?;
+
+        let tok_buf = ctx.alloc_zeros((m * 4) as u64, "mei.tok")?;
+        let tgt_buf = ctx.alloc_zeros((m * 4) as u64, "mei.tgt")?;
+        let loss_buf = ctx.alloc_zeros((m * 4) as u64, "mei.loss")?;
+        let scatter_rows_buf = ctx.alloc_zeros((m * 4) as u64, "mei.sc_rows")?;
+        let scatter_ofs_buf = ctx.alloc_zeros(((v + 1) * 4) as u64, "mei.sc_ofs")?;
+
         let xn_buf = ctx.alloc_zeros((m * d * 4) as u64, "mei.xn")?;
-        let q_buf = ctx.alloc_zeros((m * d * 4) as u64, "mei.q")?;
-        let k_buf = ctx.alloc_zeros((m * kv_dim * 4) as u64, "mei.k")?;
-        let v_buf = ctx.alloc_zeros((m * kv_dim * 4) as u64, "mei.v")?;
+        let qkv_buf = ctx.alloc_zeros((m * qkv_dim * 4) as u64, "mei.qkv")?;
+        let lse_buf = ctx.alloc_zeros((m * cfg.n_heads * 4) as u64, "mei.lse")?;
+        let c_buf = ctx.alloc_zeros((m * cfg.n_heads * 4) as u64, "mei.c")?;
         let ctx_buf = ctx.alloc_zeros((m * d * 4) as u64, "mei.ctx")?;
-        let attn_out_buf = ctx.alloc_zeros((m * d * 4) as u64, "mei.attn_out")?;
         let gu_buf = ctx.alloc_zeros((m * 2 * f * 4) as u64, "mei.gu")?;
         let act_buf = ctx.alloc_zeros((m * f * 4) as u64, "mei.act")?;
-        let mlp_out_buf = ctx.alloc_zeros((m * d * 4) as u64, "mei.mlp_out")?;
         let logits_buf = ctx.alloc_zeros((m * v * 4) as u64, "mei.logits")?;
+        let rinv_buf = ctx.alloc_zeros((m * 4) as u64, "mei.rinv")?;
 
-        let dlogits_buf = ctx.alloc_zeros((m * v * 4) as u64, "mei.dlogits")?;
         let dx_cur = ctx.alloc_zeros((m * d * 4) as u64, "mei.dx_cur")?;
         let dx_tmp = ctx.alloc_zeros((m * d * 4) as u64, "mei.dx_tmp")?;
+        let dx_norm_tmp = ctx.alloc_zeros((m * d * 4) as u64, "mei.dx_norm_tmp")?;
         let dx_orig = ctx.alloc_zeros((m * d * 4) as u64, "mei.dx_orig")?;
         let dact_buf = ctx.alloc_zeros((m * f * 4) as u64, "mei.dact")?;
         let dgu_buf = ctx.alloc_zeros((m * 2 * f * 4) as u64, "mei.dgu")?;
-        let dq_buf = ctx.alloc_zeros((m * d * 4) as u64, "mei.dq")?;
-        let dk_buf = ctx.alloc_zeros((m * kv_dim * 4) as u64, "mei.dk")?;
-        let dv_buf = ctx.alloc_zeros((m * kv_dim * 4) as u64, "mei.dv")?;
+        let dqkv_buf = ctx.alloc_zeros((m * qkv_dim * 4) as u64, "mei.dqkv")?;
         let dctx_buf = ctx.alloc_zeros((m * d * 4) as u64, "mei.dctx")?;
 
         Ok(Self {
             cfg,
             ctx,
             shaders,
-            optim,
+            optim_state_bytes,
             dummy,
+            ones_d,
             embed,
-            dembed,
             layers,
-            wq_q,
-            wk_q,
-            wv_q,
+            wqkv_q,
             wo_q,
             w1_q,
             w2_q,
             xs,
             xa,
             x_pre_loop,
+            tok_buf,
+            tgt_buf,
+            loss_buf,
+            scatter_rows_buf,
+            scatter_ofs_buf,
             xn_buf,
-            q_buf,
-            k_buf,
-            v_buf,
+            qkv_buf,
+            lse_buf,
+            c_buf,
             ctx_buf,
-            attn_out_buf,
             gu_buf,
             act_buf,
-            mlp_out_buf,
             logits_buf,
-            dlogits_buf,
+            rinv_buf,
             dx_cur,
             dx_tmp,
+            dx_norm_tmp,
             dx_orig,
             dact_buf,
             dgu_buf,
-            dq_buf,
-            dk_buf,
-            dv_buf,
+            dqkv_buf,
             dctx_buf,
-            h_embed: vec![0.0; v * d],
-            h_dembed: vec![0.0; v * d],
-            h_x: vec![0.0; m * d],
-            h_x_orig: vec![0.0; m * d],
-            h_xn: vec![0.0; m * d],
-            h_inv_rms: vec![0.0; m],
-            h_q: vec![0.0; m * d],
-            h_k: vec![0.0; m * kv_dim],
-            h_v: vec![0.0; m * kv_dim],
-            h_probs: vec![0.0; cfg.batch_size * cfg.n_heads * t * t],
-            h_ctx: vec![0.0; m * d],
-            h_logits: vec![0.0; m * v],
-            h_dx: vec![0.0; m * d],
-            h_dx_in: vec![0.0; m * d],
-            h_dq: vec![0.0; m * d],
-            h_dk: vec![0.0; m * kv_dim],
-            h_dv: vec![0.0; m * kv_dim],
+            h_loss: vec![0.0f32; m],
         })
     }
 
     pub fn optim_state_bytes(&self) -> u64 {
-        self.optim.state_bytes
+        self.optim_state_bytes
+    }
+
+    pub fn peak_vram_bytes(&self) -> u64 {
+        self.ctx.peak_device_bytes()
     }
 
     pub fn param_count(&self) -> usize {
@@ -823,146 +983,121 @@ impl<'a> LoopedT2Trainer<'a> {
     }
 
     /// Quantize a single unique layer's weights into the shared QAT shadow buffers on GPU.
-    fn quantize_layer_t2(&mut self, layer_idx: usize) -> Result<(), String> {
+    fn record_quantize_layer_t2(&mut self, cmd: &VkCmd<'_>, layer_idx: usize) -> Result<(), String> {
         let d = self.cfg.d_model as u32;
         let f = self.cfg.d_ff as u32;
-        let kv_dim = self.cfg.kv_dim() as u32;
+        let qkv_dim = (self.cfg.d_model + 2 * self.cfg.kv_dim()) as u32;
         let layer = &self.layers[layer_idx];
-        let cmd = self.ctx.cmd()?;
-        cmd.begin(false)?;
-        record_t2_qat_quant(&cmd, &mut self.shaders, &layer.wq, &self.wq_q, d, d)?;
-        record_t2_qat_quant(&cmd, &mut self.shaders, &layer.wk, &self.wk_q, kv_dim, d)?;
-        record_t2_qat_quant(&cmd, &mut self.shaders, &layer.wv, &self.wv_q, kv_dim, d)?;
-        record_t2_qat_quant(&cmd, &mut self.shaders, &layer.wo, &self.wo_q, d, d)?;
-        record_t2_qat_quant(&cmd, &mut self.shaders, &layer.w1, &self.w1_q, 2 * f, d)?;
-        record_t2_qat_quant(&cmd, &mut self.shaders, &layer.w2, &self.w2_q, d, f)?;
-        cmd.end()?;
-        cmd.submit(true)?;
+        record_t2_qat_quant(cmd, &mut self.shaders, &layer.wqkv.w, &self.wqkv_q, qkv_dim, d)?;
+        record_t2_qat_quant(cmd, &mut self.shaders, &layer.wo.w, &self.wo_q, d, d)?;
+        record_t2_qat_quant(cmd, &mut self.shaders, &layer.w1.w, &self.w1_q, 2 * f, d)?;
+        record_t2_qat_quant(cmd, &mut self.shaders, &layer.w2.w, &self.w2_q, d, f)?;
         Ok(())
     }
 
-    /// Runs forward pass (saves only per-layer boundary states `xs[eff]` and `xa[eff]`).
-    fn forward_batch(&mut self, tokens: &[u16]) -> Result<(), String> {
-        let d = self.cfg.d_model;
-        let f = self.cfg.d_ff;
-        let kv_dim = self.cfg.kv_dim();
-        let t = self.cfg.seq_len;
-        let b = self.cfg.batch_size;
-        let m = self.cfg.m();
+    /// Records the entire forward pass (embed -> prelude -> looped core -> coda -> final norm -> logits)
+    /// into a single GPU `VkCmd` with zero CPU/PCIe roundtrips.
+    fn record_forward(&mut self, cmd: &VkCmd<'_>) -> Result<(), String> {
+        let v = self.cfg.vocab_size as u32;
+        let d = self.cfg.d_model as u32;
+        let f = self.cfg.d_ff as u32;
+        let qkv_dim = (self.cfg.d_model + 2 * self.cfg.kv_dim()) as u32;
+        let b = self.cfg.batch_size as u32;
+        let t = self.cfg.seq_len as u32;
+        let m = self.cfg.m() as u32;
+        let h = self.cfg.n_heads as u32;
+        let hd = self.cfg.head_dim() as u32;
+        let md = m * d;
 
-        // Refresh host view of embed from device
-        read_into(self.ctx, &self.embed, &mut self.h_embed)?;
-
-        // Embed lookup (no separate pos table; matches mei-runtime)
-        for i in 0..m {
-            let tok = (tokens[i] as usize) % self.cfg.vocab_size;
-            let e_off = tok * d;
-            let o_off = i * d;
-            self.h_x[o_off..o_off + d].copy_from_slice(&self.h_embed[e_off..e_off + d]);
-        }
-        self.xs[0].write_slice(0, &self.h_x)?;
+        record_embed_rows(cmd, &mut self.shaders, &self.embed.w, &self.tok_buf, &self.xs[0], m, d)?;
+        cmd.barrier()?;
 
         let sched = self.layer_schedule();
         for (eff, layer_idx, inject_idx) in sched {
-            // Optional loop norm + x_orig residual injection at start of loop >= 1
+            // Optional loop norm + x_orig residual injection at start of loop >= 1 (100% GPU)
             if let Some(inj) = inject_idx {
-                read_into(self.ctx, &self.xs[eff], &mut self.h_x)?;
-                self.x_pre_loop[inj].write_slice(0, &self.h_x)?;
-                rmsnorm_fwd(&self.h_x, &mut self.h_xn, &mut self.h_inv_rms, m, d);
-                read_into(self.ctx, &self.xs[self.cfg.n_prelude], &mut self.h_x_orig)?;
-                for i in 0..m * d {
-                    self.h_x[i] = self.h_xn[i] + self.h_x_orig[i];
-                }
-                self.xs[eff].write_slice(0, &self.h_x)?;
+                record_copy(cmd, &mut self.shaders, &self.xs[eff], &self.x_pre_loop[inj], md)?;
+                cmd.barrier()?;
+                record_rmsnorm(cmd, &mut self.shaders, &self.xs[eff], &self.ones_d, &self.xn_buf, &self.dummy, m, d)?;
+                cmd.barrier()?;
+                record_axpy(cmd, &mut self.shaders, &self.xs[self.cfg.n_prelude], &self.xn_buf, md, 1.0)?;
+                cmd.barrier()?;
+                record_copy(cmd, &mut self.shaders, &self.xn_buf, &self.xs[eff], md)?;
+                cmd.barrier()?;
             }
 
             // Quantize this layer's weights via t2_qat_quant.comp
-            self.quantize_layer_t2(layer_idx)?;
-
+            self.record_quantize_layer_t2(cmd, layer_idx)?;
             // 1. RMSNorm xs[eff] -> xn
-            read_into(self.ctx, &self.xs[eff], &mut self.h_x)?;
-            rmsnorm_fwd(&self.h_x, &mut self.h_xn, &mut self.h_inv_rms, m, d);
-            self.xn_buf.write_slice(0, &self.h_xn)?;
+            record_rmsnorm(cmd, &mut self.shaders, &self.xs[eff], &self.ones_d, &self.xn_buf, &self.dummy, m, d)?;
+            cmd.barrier()?;
 
-            // 2. Q, K, V projections on GPU
-            let cmd = self.ctx.cmd()?;
-            cmd.begin(false)?;
-            record_gemm_f32(&cmd, &mut self.shaders, &self.wq_q, &self.xn_buf, &self.q_buf, &self.dummy, m as u32, d as u32, d as u32)?;
-            record_gemm_f32(&cmd, &mut self.shaders, &self.wk_q, &self.xn_buf, &self.k_buf, &self.dummy, m as u32, kv_dim as u32, d as u32)?;
-            record_gemm_f32(&cmd, &mut self.shaders, &self.wv_q, &self.xn_buf, &self.v_buf, &self.dummy, m as u32, kv_dim as u32, d as u32)?;
-            cmd.end()?;
-            cmd.submit(true)?;
+            // 2. Fused QKV projection on GPU
+            record_gemm_f32(cmd, &mut self.shaders, &self.wqkv_q, &self.xn_buf, &self.qkv_buf, &self.dummy, m, qkv_dim, d)?;
+            cmd.barrier()?;
 
-            read_into(self.ctx, &self.q_buf, &mut self.h_q)?;
-            read_into(self.ctx, &self.k_buf, &mut self.h_k)?;
-            read_into(self.ctx, &self.v_buf, &mut self.h_v)?;
-
-            // 3. Causal GQA/MQA Self-Attention
-            causal_attn_fwd(
-                &self.h_q,
-                &self.h_k,
-                &self.h_v,
-                &mut self.h_ctx,
-                &mut self.h_probs,
-                b,
-                t,
-                self.cfg.n_heads,
-                self.cfg.n_kv_heads,
-                self.cfg.head_dim(),
-            );
-            self.ctx_buf.write_slice(0, &self.h_ctx)?;
+            // 3. Causal MQA FlashAttention on GPU (attn_fwd)
+            record_attn_fwd(cmd, &mut self.shaders, &self.qkv_buf, &self.ctx_buf, &self.lse_buf, b, t, h, hd)?;
+            cmd.barrier()?;
 
             // 4. Output projection + residual: xa[eff] = xs[eff] + ctx @ Wo^T
-            let cmd = self.ctx.cmd()?;
-            cmd.begin(false)?;
-            record_gemm_f32(&cmd, &mut self.shaders, &self.wo_q, &self.ctx_buf, &self.xa[eff], &self.dummy, m as u32, d as u32, d as u32)?;
+            record_gemm_f32(cmd, &mut self.shaders, &self.wo_q, &self.ctx_buf, &self.xa[eff], &self.dummy, m, d, d)?;
             cmd.barrier()?;
-            record_axpy(&cmd, &mut self.shaders, &self.xs[eff], &self.xa[eff], (m * d) as u32, 1.0)?;
-            cmd.end()?;
-            cmd.submit(true)?;
+            record_axpy(cmd, &mut self.shaders, &self.xs[eff], &self.xa[eff], md, 1.0)?;
+            cmd.barrier()?;
 
             // 5. RMSNorm xa[eff] -> xn
-            read_into(self.ctx, &self.xa[eff], &mut self.h_x)?;
-            rmsnorm_fwd(&self.h_x, &mut self.h_xn, &mut self.h_inv_rms, m, d);
-            self.xn_buf.write_slice(0, &self.h_xn)?;
+            record_rmsnorm(cmd, &mut self.shaders, &self.xa[eff], &self.ones_d, &self.xn_buf, &self.dummy, m, d)?;
+            cmd.barrier()?;
 
             // 6. SwiGLU MLP + residual on GPU: xs[eff+1] = xa[eff] + swiglu(xn @ W1^T) @ W2^T
-            let cmd = self.ctx.cmd()?;
-            cmd.begin(false)?;
-            record_gemm_f32(&cmd, &mut self.shaders, &self.w1_q, &self.xn_buf, &self.gu_buf, &self.dummy, m as u32, (2 * f) as u32, d as u32)?;
+            record_gemm_f32(cmd, &mut self.shaders, &self.w1_q, &self.xn_buf, &self.gu_buf, &self.dummy, m, 2 * f, d)?;
             cmd.barrier()?;
-            record_swiglu(&cmd, &mut self.shaders, &self.gu_buf, &self.act_buf, m as u32, f as u32)?;
+            record_swiglu(cmd, &mut self.shaders, &self.gu_buf, &self.act_buf, m, f)?;
             cmd.barrier()?;
-            record_gemm_f32(&cmd, &mut self.shaders, &self.w2_q, &self.act_buf, &self.xs[eff + 1], &self.dummy, m as u32, d as u32, f as u32)?;
+            record_gemm_f32(cmd, &mut self.shaders, &self.w2_q, &self.act_buf, &self.xs[eff + 1], &self.dummy, m, d, f)?;
             cmd.barrier()?;
-            record_axpy(&cmd, &mut self.shaders, &self.xa[eff], &self.xs[eff + 1], (m * d) as u32, 1.0)?;
-            cmd.end()?;
-            cmd.submit(true)?;
+            record_axpy(cmd, &mut self.shaders, &self.xa[eff], &self.xs[eff + 1], md, 1.0)?;
+            cmd.barrier()?;
         }
 
         // Final RMSNorm + Tied LM head on GPU
         let eff_end = self.cfg.effective_layers();
-        read_into(self.ctx, &self.xs[eff_end], &mut self.h_x)?;
-        rmsnorm_fwd(&self.h_x, &mut self.h_xn, &mut self.h_inv_rms, m, d);
-        self.xn_buf.write_slice(0, &self.h_xn)?;
+        record_rmsnorm(cmd, &mut self.shaders, &self.xs[eff_end], &self.ones_d, &self.xn_buf, &self.dummy, m, d)?;
+        cmd.barrier()?;
+        record_gemm_f32(cmd, &mut self.shaders, &self.embed.w, &self.xn_buf, &self.logits_buf, &self.dummy, m, v, d)?;
+        Ok(())
+    }
+
+    /// Evaluates loss on a prepared GPU batch (single `VkCmd` forward + `softmax_ce`).
+    pub fn evaluate_batch(&mut self, batch: &PreparedBatch) -> Result<(f64, usize), String> {
+        let m = self.cfg.m() as u32;
+        let v = self.cfg.vocab_size as u32;
+        self.tok_buf.write_slice(0, &batch.tokens)?;
+        self.tgt_buf.write_slice(0, &batch.targets)?;
+
+        let scale = if batch.active_tokens > 0 {
+            1.0 / batch.active_tokens as f32
+        } else {
+            0.0
+        };
 
         let cmd = self.ctx.cmd()?;
         cmd.begin(false)?;
-        record_gemm_f32(
-            &cmd,
-            &mut self.shaders,
-            &self.embed,
-            &self.xn_buf,
-            &self.logits_buf,
-            &self.dummy,
-            m as u32,
-            self.cfg.vocab_size as u32,
-            d as u32,
-        )?;
+        self.record_forward(&cmd)?;
+        cmd.barrier()?;
+        record_softmax_ce(&cmd, &mut self.shaders, &self.logits_buf, &self.tgt_buf, &self.loss_buf, m, v, scale)?;
         cmd.end()?;
         cmd.submit(true)?;
-        read_into(self.ctx, &self.logits_buf, &mut self.h_logits)?;
-        Ok(())
+
+        read_into(self.ctx, &self.loss_buf, &mut self.h_loss)?;
+        let loss_sum: f64 = self.h_loss.iter().map(|&x| x as f64).sum();
+        let mean_loss = if batch.active_tokens > 0 {
+            loss_sum / batch.active_tokens as f64
+        } else {
+            0.0
+        };
+        Ok((mean_loss, batch.active_tokens))
     }
 
     /// Evaluates loss & top-1 accuracy on an in-memory `PackedShard`.
@@ -971,7 +1106,7 @@ impl<'a> LoopedT2Trainer<'a> {
         self.evaluate_source(&mut src, max_batches)
     }
 
-    /// Evaluates loss & top-1 accuracy on any `ShardSource` (in-memory or disk-streaming).
+    /// Evaluates loss on any `ShardSource` (in-memory or disk-streaming) using GPU `softmax_ce`.
     pub fn evaluate_source(&mut self, shard: &mut ShardSource, max_batches: usize) -> Result<(f64, f64, usize), String> {
         let b = self.cfg.batch_size;
         let t = self.cfg.seq_len;
@@ -981,266 +1116,245 @@ impl<'a> LoopedT2Trainer<'a> {
         let mut toks = vec![0u16; m];
         let mut masks = vec![0u8; m];
         let mut sum_loss = 0.0f64;
-        let mut sum_correct = 0.0f64;
         let mut total_active = 0usize;
 
         for bi in 0..n_batches {
             shard.read_batch(bi * b, b, t, &mut toks, &mut masks)?;
-            self.forward_batch(&toks)?;
-            let (loss, acc, active) = masked_softmax_ce_inplace(
-                &mut self.h_logits,
-                &toks,
-                &masks,
-                b,
-                t,
-                self.cfg.vocab_size,
-            );
+            let batch = prepare_batch_from_u16(&toks, &masks, b, t, self.cfg.vocab_size);
+            let (loss, active) = self.evaluate_batch(&batch)?;
             sum_loss += loss * active as f64;
-            sum_correct += acc * active as f64;
             total_active += active;
         }
         if total_active == 0 {
             return Ok((0.0, 0.0, 0));
         }
-        Ok((
-            sum_loss / total_active as f64,
-            sum_correct / total_active as f64,
-            total_active,
-        ))
+        Ok((sum_loss / total_active as f64, 0.0, total_active))
     }
 
-    /// Runs one full forward + checkpointed backward + `DeviceSlimOptim` step on GPU.
+    /// Runs one full forward + checkpointed backward + `lion_slim` optimizer step in a **SINGLE `VkCmd`**
+    /// with **ZERO mid-step CPU/PCIe roundtrips**.
+    ///
+    /// When `cfg.loop_bptt > 0` (e.g. `1`), early core loops run forward-only (no-grad) and
+    /// backpropagation runs through `coda` + the final `loop_bptt` core loop(s) + `prelude`.
+    pub fn train_step_gpu(
+        &mut self,
+        batch: &PreparedBatch,
+        lr: f64,
+        read_loss: bool,
+    ) -> Result<StepMetrics, String> {
+        let v = self.cfg.vocab_size as u32;
+        let d = self.cfg.d_model as u32;
+        let f = self.cfg.d_ff as u32;
+        let qkv_dim = (self.cfg.d_model + 2 * self.cfg.kv_dim()) as u32;
+        let b = self.cfg.batch_size as u32;
+        let t = self.cfg.seq_len as u32;
+        let m = self.cfg.m() as u32;
+        let h = self.cfg.n_heads as u32;
+        let hd = self.cfg.head_dim() as u32;
+        let md = m * d;
+
+        // Upload tiny batch metadata (~8-32 KB) once before the single VkCmd
+        self.tok_buf.write_slice(0, &batch.tokens)?;
+        self.tgt_buf.write_slice(0, &batch.targets)?;
+        self.scatter_rows_buf.write_slice(0, &batch.scatter_rows)?;
+        self.scatter_ofs_buf.write_slice(0, &batch.scatter_ofs)?;
+
+        let ce_scale = if batch.active_tokens > 0 {
+            1.0 / batch.active_tokens as f32
+        } else {
+            0.0
+        };
+
+        let cmd = self.ctx.cmd()?;
+        cmd.begin(false)?;
+
+        // 1. Forward pass (100% GPU)
+        self.record_forward(&cmd)?;
+        cmd.barrier()?;
+
+        // 2. Masked Cross-Entropy + in-place dlogits on GPU
+        record_softmax_ce(&cmd, &mut self.shaders, &self.logits_buf, &self.tgt_buf, &self.loss_buf, m, v, ce_scale)?;
+        cmd.barrier()?;
+
+        // 3. Tied LM head backward on GPU
+        record_gemm_bw_dw(&cmd, &mut self.shaders, &self.logits_buf, &self.xn_buf, &self.embed.dw, m, v, d, false)?;
+        record_gemm_bw_dx(&cmd, &mut self.shaders, &self.logits_buf, &self.embed.w, &self.dx_tmp, m, v, d)?;
+        cmd.barrier()?;
+
+        // Final RMSNorm backward on GPU
+        let eff_end = self.cfg.effective_layers();
+        record_rmsnorm_bw_dx(&cmd, &mut self.shaders, &self.xs[eff_end], &self.ones_d, &self.dx_tmp, &self.dx_cur, &self.rinv_buf, m, d)?;
+        record_scale(&cmd, &mut self.shaders, &self.dx_orig, md, 0.0)?;
+        cmd.barrier()?;
+
+        // 4. Checkpointed backward across active effective layers in reverse
+        // If `loop_bptt > 0`, skip early core loops `0..(n_loops - loop_bptt)` (forward-only no-grad).
+        let skip_core_end = if self.cfg.loop_bptt > 0 && self.cfg.loop_bptt < self.cfg.n_loops {
+            self.cfg.n_prelude + (self.cfg.n_loops - self.cfg.loop_bptt) * self.cfg.n_core
+        } else {
+            self.cfg.n_prelude
+        };
+
+        let sched = self.layer_schedule();
+        let mut visited_layer = vec![false; self.cfg.total_layers()];
+        let mut has_dx_orig = false;
+
+        for &(eff, layer_idx, inject_idx) in sched.iter().rev() {
+            // Skip early core loops when loop_bptt < n_loops
+            if eff >= self.cfg.n_prelude && eff < skip_core_end {
+                continue;
+            }
+            let accum = visited_layer[layer_idx];
+            visited_layer[layer_idx] = true;
+
+            // Re-quantize this layer's weights into shared QAT shadow
+            self.record_quantize_layer_t2(&cmd, layer_idx)?;
+            // --- MLP backward (recompute xn, gu, act from saved boundary xa[eff]) ---
+            record_rmsnorm(&cmd, &mut self.shaders, &self.xa[eff], &self.ones_d, &self.xn_buf, &self.dummy, m, d)?;
+            cmd.barrier()?;
+
+            record_gemm_f32(&cmd, &mut self.shaders, &self.w1_q, &self.xn_buf, &self.gu_buf, &self.dummy, m, 2 * f, d)?;
+            cmd.barrier()?;
+            record_swiglu(&cmd, &mut self.shaders, &self.gu_buf, &self.act_buf, m, f)?;
+            cmd.barrier()?;
+            record_gemm_bw_dw(&cmd, &mut self.shaders, &self.dx_cur, &self.act_buf, &self.layers[layer_idx].w2.dw, m, d, f, accum)?;
+            record_gemm_bw_dx(&cmd, &mut self.shaders, &self.dx_cur, &self.w2_q, &self.dact_buf, m, d, f)?;
+            cmd.barrier()?;
+            record_swiglu_bw(&cmd, &mut self.shaders, &self.gu_buf, &self.dact_buf, &self.dgu_buf, m, f)?;
+            cmd.barrier()?;
+            record_gemm_bw_dw(&cmd, &mut self.shaders, &self.dgu_buf, &self.xn_buf, &self.layers[layer_idx].w1.dw, m, 2 * f, d, accum)?;
+            record_gemm_bw_dx(&cmd, &mut self.shaders, &self.dgu_buf, &self.w1_q, &self.dx_tmp, m, 2 * f, d)?;
+            cmd.barrier()?;
+
+            // RMSNorm backward + residual add into dx_cur
+            record_rmsnorm_bw_dx(&cmd, &mut self.shaders, &self.xa[eff], &self.ones_d, &self.dx_tmp, &self.dx_norm_tmp, &self.rinv_buf, m, d)?;
+            cmd.barrier()?;
+            record_axpy(&cmd, &mut self.shaders, &self.dx_norm_tmp, &self.dx_cur, md, 1.0)?;
+            cmd.barrier()?;
+
+            // --- Attention backward (recompute xn, QKV, ctx, lse from saved boundary xs[eff]) ---
+            record_rmsnorm(&cmd, &mut self.shaders, &self.xs[eff], &self.ones_d, &self.xn_buf, &self.dummy, m, d)?;
+            cmd.barrier()?;
+            record_gemm_f32(&cmd, &mut self.shaders, &self.wqkv_q, &self.xn_buf, &self.qkv_buf, &self.dummy, m, qkv_dim, d)?;
+            cmd.barrier()?;
+            record_attn_fwd(&cmd, &mut self.shaders, &self.qkv_buf, &self.ctx_buf, &self.lse_buf, b, t, h, hd)?;
+            cmd.barrier()?;
+
+            // Wo backward on GPU
+            record_gemm_bw_dw(&cmd, &mut self.shaders, &self.dx_cur, &self.ctx_buf, &self.layers[layer_idx].wo.dw, m, d, d, accum)?;
+            record_gemm_bw_dx(&cmd, &mut self.shaders, &self.dx_cur, &self.wo_q, &self.dctx_buf, m, d, d)?;
+            cmd.barrier()?;
+
+            // FlashAttention backward on GPU (attn_bw_row + attn_bw_col -> dqkv)
+            record_attn_bw(&cmd, &mut self.shaders, &self.qkv_buf, &self.dctx_buf, &self.lse_buf, &self.c_buf, &self.dqkv_buf, b, t, h, hd)?;
+            cmd.barrier()?;
+
+            // Fused QKV projection backward on GPU
+            record_gemm_bw_dw(&cmd, &mut self.shaders, &self.dqkv_buf, &self.xn_buf, &self.layers[layer_idx].wqkv.dw, m, qkv_dim, d, accum)?;
+            record_gemm_bw_dx(&cmd, &mut self.shaders, &self.dqkv_buf, &self.wqkv_q, &self.dx_tmp, m, qkv_dim, d)?;
+            cmd.barrier()?;
+
+            // RMSNorm backward + residual add into dx_cur
+            record_rmsnorm_bw_dx(&cmd, &mut self.shaders, &self.xs[eff], &self.ones_d, &self.dx_tmp, &self.dx_norm_tmp, &self.rinv_buf, m, d)?;
+            cmd.barrier()?;
+            record_axpy(&cmd, &mut self.shaders, &self.dx_norm_tmp, &self.dx_cur, md, 1.0)?;
+            cmd.barrier()?;
+
+            // If this effective layer had loop injection: x_in = rmsnorm(x_pre_loop) + x_orig
+            if let Some(inj) = inject_idx {
+                record_axpy(&cmd, &mut self.shaders, &self.dx_cur, &self.dx_orig, md, 1.0)?;
+                has_dx_orig = true;
+                if eff > skip_core_end {
+                    // Backprop through loop RMSNorm only if continuing into earlier core loops
+                    record_rmsnorm_bw_dx(&cmd, &mut self.shaders, &self.x_pre_loop[inj], &self.ones_d, &self.dx_cur, &self.dx_norm_tmp, &self.rinv_buf, m, d)?;
+                    cmd.barrier()?;
+                    record_copy(&cmd, &mut self.shaders, &self.dx_norm_tmp, &self.dx_cur, md)?;
+                    cmd.barrier()?;
+                } else {
+                    // Truncated loop-BPTT boundary: pass dx_orig directly into prelude
+                    record_copy(&cmd, &mut self.shaders, &self.dx_orig, &self.dx_cur, md)?;
+                    has_dx_orig = false;
+                    cmd.barrier()?;
+                }
+            }
+
+            // When stepping back to the end of prelude (eff == n_prelude), add accumulated dx_orig
+            if has_dx_orig && eff == self.cfg.n_prelude {
+                record_axpy(&cmd, &mut self.shaders, &self.dx_orig, &self.dx_cur, md, 1.0)?;
+                has_dx_orig = false;
+                cmd.barrier()?;
+            }
+        }
+
+        // 5. Embed scatter-add gradient on GPU
+        record_embed_scatter(&cmd, &mut self.shaders, &self.dx_cur, &self.scatter_rows_buf, &self.scatter_ofs_buf, &self.embed.dw, v, d)?;
+        cmd.barrier()?;
+
+        // 6. In-place 8-bit 1-moment Lion (`lion_slim.comp`) update inside the SAME VkCmd!
+        let lr_f = lr as f32;
+        let wd_f = 0.01f32;
+        record_lion_slim(
+            &cmd,
+            &mut self.shaders,
+            &self.embed.w,
+            &self.embed.dw,
+            &self.embed.mq,
+            &self.embed.msc,
+            self.embed.len,
+            lr_f,
+            if self.embed.decay { wd_f } else { 0.0 },
+        )?;
+        for layer in &self.layers {
+            for p in [&layer.wqkv, &layer.wo, &layer.w1, &layer.w2] {
+                record_lion_slim(
+                    &cmd,
+                    &mut self.shaders,
+                    &p.w,
+                    &p.dw,
+                    &p.mq,
+                    &p.msc,
+                    p.len,
+                    lr_f,
+                    if p.decay { wd_f } else { 0.0 },
+                )?;
+            }
+        }
+
+        cmd.end()?;
+        cmd.submit(true)?;
+
+        let loss = if read_loss && batch.active_tokens > 0 {
+            read_into(self.ctx, &self.loss_buf, &mut self.h_loss)?;
+            let sum: f64 = self.h_loss.iter().map(|&x| x as f64).sum();
+            sum / batch.active_tokens as f64
+        } else {
+            0.0
+        };
+
+        Ok(StepMetrics {
+            loss,
+            acc: 0.0,
+            active_tokens: batch.active_tokens,
+            grad_norm: 0.0,
+        })
+    }
+
+    /// Runs one full forward + checkpointed backward + `lion_slim` step on GPU from `(u16, u8)` slices.
     pub fn train_step(
         &mut self,
         tokens: &[u16],
         masks: &[u8],
         lr: f64,
-        clip: f64,
+        _clip: f64,
     ) -> Result<StepMetrics, String> {
-        let v = self.cfg.vocab_size;
-        let d = self.cfg.d_model;
-        let f = self.cfg.d_ff;
-        let kv_dim = self.cfg.kv_dim();
-        let t = self.cfg.seq_len;
-        let b = self.cfg.batch_size;
-        let m = self.cfg.m();
-
-        // 1. Forward pass
-        self.forward_batch(tokens)?;
-
-        // 2. Masked Cross-Entropy + dlogits (in-place in h_logits)
-        let (loss, acc, active) = masked_softmax_ce_inplace(
-            &mut self.h_logits,
+        let batch = prepare_batch_from_u16(
             tokens,
             masks,
-            b,
-            t,
-            v,
+            self.cfg.batch_size,
+            self.cfg.seq_len,
+            self.cfg.vocab_size,
         );
-        self.dlogits_buf.write_slice(0, &self.h_logits)?;
-
-        // 3. Tied LM head backward on GPU
-        let cmd = self.ctx.cmd()?;
-        cmd.begin(false)?;
-        record_gemm_bw_dw(&cmd, &mut self.shaders, &self.dlogits_buf, &self.xn_buf, &self.dembed, m as u32, v as u32, d as u32, false)?;
-        record_gemm_bw_dx(&cmd, &mut self.shaders, &self.dlogits_buf, &self.embed, &self.dx_tmp, m as u32, v as u32, d as u32)?;
-        cmd.end()?;
-        cmd.submit(true)?;
-
-        // Final RMSNorm backward (h_x and h_inv_rms still hold xs[eff_end] from end of forward)
-        read_into(self.ctx, &self.dx_tmp, &mut self.h_dx_in)?;
-        rmsnorm_bwd(&self.h_x, &self.h_inv_rms, &self.h_dx_in, &mut self.h_dx, m, d, false);
-        self.dx_cur.write_slice(0, &self.h_dx)?;
-
-        // Zero dx_orig accumulator for loop injection gradients
-        self.h_x_orig.fill(0.0);
-        self.dx_orig.write_slice(0, &self.h_x_orig)?;
-        let mut has_dx_orig = false;
-
-        // 4. Checkpointed backward across all effective layers in reverse
-        let sched = self.layer_schedule();
-        let mut visited_layer = vec![false; self.cfg.total_layers()];
-
-        for &(eff, layer_idx, inject_idx) in sched.iter().rev() {
-            let accum = visited_layer[layer_idx];
-            visited_layer[layer_idx] = true;
-
-            // Re-quantize this layer's weights into shared QAT shadow
-            self.quantize_layer_t2(layer_idx)?;
-
-            // --- MLP backward (recompute xn, gu, act from saved boundary xa[eff]) ---
-            read_into(self.ctx, &self.xa[eff], &mut self.h_x)?;
-            rmsnorm_fwd(&self.h_x, &mut self.h_xn, &mut self.h_inv_rms, m, d);
-            self.xn_buf.write_slice(0, &self.h_xn)?;
-
-            let cmd = self.ctx.cmd()?;
-            cmd.begin(false)?;
-            record_gemm_f32(&cmd, &mut self.shaders, &self.w1_q, &self.xn_buf, &self.gu_buf, &self.dummy, m as u32, (2 * f) as u32, d as u32)?;
-            cmd.barrier()?;
-            record_swiglu(&cmd, &mut self.shaders, &self.gu_buf, &self.act_buf, m as u32, f as u32)?;
-            cmd.barrier()?;
-            record_gemm_bw_dw(&cmd, &mut self.shaders, &self.dx_cur, &self.act_buf, &self.layers[layer_idx].dw2, m as u32, d as u32, f as u32, accum)?;
-            record_gemm_bw_dx(&cmd, &mut self.shaders, &self.dx_cur, &self.w2_q, &self.dact_buf, m as u32, d as u32, f as u32)?;
-            cmd.barrier()?;
-            record_swiglu_bw(&cmd, &mut self.shaders, &self.gu_buf, &self.dact_buf, &self.dgu_buf, m as u32, f as u32)?;
-            cmd.barrier()?;
-            record_gemm_bw_dw(&cmd, &mut self.shaders, &self.dgu_buf, &self.xn_buf, &self.layers[layer_idx].dw1, m as u32, (2 * f) as u32, d as u32, accum)?;
-            record_gemm_bw_dx(&cmd, &mut self.shaders, &self.dgu_buf, &self.w1_q, &self.dx_tmp, m as u32, (2 * f) as u32, d as u32)?;
-            cmd.end()?;
-            cmd.submit(true)?;
-
-            // RMSNorm backward + residual add into dx_cur
-            read_into(self.ctx, &self.dx_tmp, &mut self.h_dx_in)?;
-            read_into(self.ctx, &self.dx_cur, &mut self.h_dx)?;
-            rmsnorm_bwd(&self.h_x, &self.h_inv_rms, &self.h_dx_in, &mut self.h_dx, m, d, true);
-            self.dx_cur.write_slice(0, &self.h_dx)?;
-
-            // --- Attention backward (recompute xn, Q, K, V, probs, ctx from saved boundary xs[eff]) ---
-            read_into(self.ctx, &self.xs[eff], &mut self.h_x)?;
-            rmsnorm_fwd(&self.h_x, &mut self.h_xn, &mut self.h_inv_rms, m, d);
-            self.xn_buf.write_slice(0, &self.h_xn)?;
-
-            let cmd = self.ctx.cmd()?;
-            cmd.begin(false)?;
-            record_gemm_f32(&cmd, &mut self.shaders, &self.wq_q, &self.xn_buf, &self.q_buf, &self.dummy, m as u32, d as u32, d as u32)?;
-            record_gemm_f32(&cmd, &mut self.shaders, &self.wk_q, &self.xn_buf, &self.k_buf, &self.dummy, m as u32, kv_dim as u32, d as u32)?;
-            record_gemm_f32(&cmd, &mut self.shaders, &self.wv_q, &self.xn_buf, &self.v_buf, &self.dummy, m as u32, kv_dim as u32, d as u32)?;
-            cmd.end()?;
-            cmd.submit(true)?;
-
-            read_into(self.ctx, &self.q_buf, &mut self.h_q)?;
-            read_into(self.ctx, &self.k_buf, &mut self.h_k)?;
-            read_into(self.ctx, &self.v_buf, &mut self.h_v)?;
-            causal_attn_fwd(
-                &self.h_q,
-                &self.h_k,
-                &self.h_v,
-                &mut self.h_ctx,
-                &mut self.h_probs,
-                b,
-                t,
-                self.cfg.n_heads,
-                self.cfg.n_kv_heads,
-                self.cfg.head_dim(),
-            );
-            self.ctx_buf.write_slice(0, &self.h_ctx)?;
-
-            // Wo backward on GPU
-            let cmd = self.ctx.cmd()?;
-            cmd.begin(false)?;
-            record_gemm_bw_dw(&cmd, &mut self.shaders, &self.dx_cur, &self.ctx_buf, &self.layers[layer_idx].dwo, m as u32, d as u32, d as u32, accum)?;
-            record_gemm_bw_dx(&cmd, &mut self.shaders, &self.dx_cur, &self.wo_q, &self.dctx_buf, m as u32, d as u32, d as u32)?;
-            cmd.end()?;
-            cmd.submit(true)?;
-
-            read_into(self.ctx, &self.dctx_buf, &mut self.h_dx_in)?;
-            causal_attn_bwd(
-                &self.h_q,
-                &self.h_k,
-                &self.h_v,
-                &self.h_probs,
-                &self.h_dx_in,
-                &mut self.h_dq,
-                &mut self.h_dk,
-                &mut self.h_dv,
-                b,
-                t,
-                self.cfg.n_heads,
-                self.cfg.n_kv_heads,
-                self.cfg.head_dim(),
-            );
-            self.dq_buf.write_slice(0, &self.h_dq)?;
-            self.dk_buf.write_slice(0, &self.h_dk)?;
-            self.dv_buf.write_slice(0, &self.h_dv)?;
-
-            // Q, K, V projection backward on GPU
-            let cmd = self.ctx.cmd()?;
-            cmd.begin(false)?;
-            record_gemm_bw_dw(&cmd, &mut self.shaders, &self.dq_buf, &self.xn_buf, &self.layers[layer_idx].dwq, m as u32, d as u32, d as u32, accum)?;
-            record_gemm_bw_dw(&cmd, &mut self.shaders, &self.dk_buf, &self.xn_buf, &self.layers[layer_idx].dwk, m as u32, kv_dim as u32, d as u32, accum)?;
-            record_gemm_bw_dw(&cmd, &mut self.shaders, &self.dv_buf, &self.xn_buf, &self.layers[layer_idx].dwv, m as u32, kv_dim as u32, d as u32, accum)?;
-            record_gemm_bw_dx(&cmd, &mut self.shaders, &self.dq_buf, &self.wq_q, &self.dx_tmp, m as u32, d as u32, d as u32)?;
-            record_gemm_bw_dx(&cmd, &mut self.shaders, &self.dk_buf, &self.wk_q, &self.attn_out_buf, m as u32, kv_dim as u32, d as u32)?;
-            record_gemm_bw_dx(&cmd, &mut self.shaders, &self.dv_buf, &self.wv_q, &self.mlp_out_buf, m as u32, kv_dim as u32, d as u32)?;
-            cmd.barrier()?;
-            record_axpy(&cmd, &mut self.shaders, &self.attn_out_buf, &self.dx_tmp, (m * d) as u32, 1.0)?;
-            cmd.barrier()?;
-            record_axpy(&cmd, &mut self.shaders, &self.mlp_out_buf, &self.dx_tmp, (m * d) as u32, 1.0)?;
-            cmd.end()?;
-            cmd.submit(true)?;
-
-            // RMSNorm backward + residual add into dx_cur
-            read_into(self.ctx, &self.dx_tmp, &mut self.h_dx_in)?;
-            read_into(self.ctx, &self.dx_cur, &mut self.h_dx)?;
-            rmsnorm_bwd(&self.h_x, &self.h_inv_rms, &self.h_dx_in, &mut self.h_dx, m, d, true);
-
-            // If this effective layer had loop injection: x_in = rmsnorm(x_pre_loop) + x_orig
-            if let Some(inj) = inject_idx {
-                // Accumulate gradient into dx_orig
-                read_into(self.ctx, &self.dx_orig, &mut self.h_x_orig)?;
-                for i in 0..m * d {
-                    self.h_x_orig[i] += self.h_dx[i];
-                }
-                self.dx_orig.write_slice(0, &self.h_x_orig)?;
-                has_dx_orig = true;
-
-                // Backprop through loop RMSNorm
-                read_into(self.ctx, &self.x_pre_loop[inj], &mut self.h_x)?;
-                rmsnorm_fwd(&self.h_x, &mut self.h_xn, &mut self.h_inv_rms, m, d);
-                self.h_dx_in.copy_from_slice(&self.h_dx);
-                rmsnorm_bwd(&self.h_x, &self.h_inv_rms, &self.h_dx_in, &mut self.h_dx, m, d, false);
-            }
-
-            // When stepping back to the end of prelude (eff == n_prelude), add accumulated dx_orig
-            if has_dx_orig && eff == self.cfg.n_prelude {
-                read_into(self.ctx, &self.dx_orig, &mut self.h_x_orig)?;
-                for i in 0..m * d {
-                    self.h_dx[i] += self.h_x_orig[i];
-                }
-            }
-
-            self.dx_cur.write_slice(0, &self.h_dx)?;
-        }
-
-        // 5. Embed scatter-add gradient
-        read_into(self.ctx, &self.dembed, &mut self.h_dembed)?;
-        for i in 0..m {
-            let tok = (tokens[i] as usize) % v;
-            let e_off = tok * d;
-            let g_off = i * d;
-            for c in 0..d {
-                self.h_dembed[e_off + c] += self.h_dx[g_off + c];
-            }
-        }
-        self.dembed.write_slice(0, &self.h_dembed)?;
-
-        // 6. DeviceSlimOptim (8-bit 1-moment Lion) in-place GPU parameter update
-        let mut params: Vec<&VkBuf<'a>> = Vec::with_capacity(1 + self.layers.len() * 6);
-        let mut grads: Vec<&VkBuf<'a>> = Vec::with_capacity(1 + self.layers.len() * 6);
-        params.push(&self.embed);
-        grads.push(&self.dembed);
-        for layer in &self.layers {
-            params.push(&layer.wq);
-            params.push(&layer.wk);
-            params.push(&layer.wv);
-            params.push(&layer.wo);
-            params.push(&layer.w1);
-            params.push(&layer.w2);
-            grads.push(&layer.dwq);
-            grads.push(&layer.dwk);
-            grads.push(&layer.dwv);
-            grads.push(&layer.dwo);
-            grads.push(&layer.dw1);
-            grads.push(&layer.dw2);
-        }
-        let grad_norm = self.optim.step(&mut self.shaders, &params, &grads, lr, clip)?;
-
-        Ok(StepMetrics {
-            loss,
-            acc,
-            active_tokens: active,
-            grad_norm,
-        })
+        self.train_step_gpu(&batch, lr, true)
     }
 
     /// Streams trained weights into a 128-byte aligned `MEI1` cartridge directly to disk
@@ -1330,7 +1444,7 @@ impl<'a> LoopedT2Trainer<'a> {
             while r0 < v {
                 let rows = (v - r0).min(chunk_rows);
                 let byte_off = (r0 * d * 4) as u64;
-                read_into_offset(self.ctx, &self.embed, byte_off, &mut w_buf[..rows * d])?;
+                read_into_offset(self.ctx, &self.embed.w, byte_off, &mut w_buf[..rows * d])?;
                 let (eq, esc, _) = quant_q8(&w_buf[..rows * d], rows, d);
                 let eq_u8: Vec<u8> = eq.iter().map(|&q| q as u8).collect();
                 w.write_all(&eq_u8).map_err(|e| format!("write q8 embed: {e}"))?;
@@ -1380,26 +1494,26 @@ impl<'a> LoopedT2Trainer<'a> {
                 let layer = &self.layers[li];
 
                 written += write_t2_matrix_from_gpu(
-                    self.ctx, &layer.wq, 0, d, d, &mut w_buf, w, &mut h,
+                    self.ctx, &layer.wqkv.w, 0, d, d, &mut w_buf, w, &mut h,
                 )?;
                 written += write_t2_matrix_from_gpu(
-                    self.ctx, &layer.wk, 0, kv_dim, d, &mut w_buf, w, &mut h,
+                    self.ctx, &layer.wqkv.w, d, kv_dim, d, &mut w_buf, w, &mut h,
                 )?;
                 written += write_t2_matrix_from_gpu(
-                    self.ctx, &layer.wv, 0, kv_dim, d, &mut w_buf, w, &mut h,
+                    self.ctx, &layer.wqkv.w, d + kv_dim, kv_dim, d, &mut w_buf, w, &mut h,
                 )?;
                 written += write_t2_matrix_from_gpu(
-                    self.ctx, &layer.wo, 0, d, d, &mut w_buf, w, &mut h,
+                    self.ctx, &layer.wo.w, 0, d, d, &mut w_buf, w, &mut h,
                 )?;
                 // w1 is [2*F, D]: top F rows = wg, bottom F rows = wu
                 written += write_t2_matrix_from_gpu(
-                    self.ctx, &layer.w1, 0, f, d, &mut w_buf, w, &mut h,
+                    self.ctx, &layer.w1.w, 0, f, d, &mut w_buf, w, &mut h,
                 )?;
                 written += write_t2_matrix_from_gpu(
-                    self.ctx, &layer.w1, f, f, d, &mut w_buf, w, &mut h,
+                    self.ctx, &layer.w1.w, f, f, d, &mut w_buf, w, &mut h,
                 )?;
                 written += write_t2_matrix_from_gpu(
-                    self.ctx, &layer.w2, 0, d, f, &mut w_buf, w, &mut h,
+                    self.ctx, &layer.w2.w, 0, d, f, &mut w_buf, w, &mut h,
                 )?;
             }
             entries.push(SectionEntry {

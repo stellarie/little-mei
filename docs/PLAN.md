@@ -14,7 +14,7 @@
 
 | Constraint | Requirement | Rationale |
 |---|---|---|
-| **Resident RAM ceiling** | `<= 100,000,000 bytes` (`95.37 MiB`) peak RSS (`PeakWorkingSetSize` on Windows) | Enforces true edge/desktop-background footprint with zero swap thrashing. |
+| **Resident RAM ceiling** | Inference: `<= 100,000,000 bytes` (`95.37 MiB`) peak RSS; Training: `<= 300 MiB` (`<= 100 MiB` single-buffer mode supported) | Enforces true edge/desktop-background inference footprint while allowing double-buffered async BLT shard prefetching during training. |
 | **Zero Python at inference** | No Python interpreter, NumPy, PyTorch, or ONNX Runtime in the inference path | Eliminates interpreter RSS overhead (~40–100+ MB) and copy-heavy FP32 tensor paths. |
 | **Zero Python at training** | Rust training driver (`little-mei-train`) + existing `little-vk` Vulkan 1.3 SPIR-V shaders | Keeps the entire stack self-contained, deterministic, and free of Python/CUDA lock-in. |
 | **Single-cartridge residency** | At most one `.mei` file mapped into the process working set at any instant | Bounds worst-case memory to the largest single cartridge + fixed runtime buffers. |
@@ -360,3 +360,16 @@ No target-scale (`212.36M`) training run starts until the architecture and runti
 - **Session 5+ — Target `212.36M` Specialists (`P8`–`P9`)**:
   - Pass `P8` 8 GB VRAM dry-run on `little-vk`.
   - Train, export, and evaluate `chat.mei`, `math.mei`, `code.mei`, and `arch.mei`.
+
+---
+
+## 10. Measured Single-`VkCmd` BLT Training Benchmarks (AMD Radeon RX 6600)
+
+Measured with `mei-train --blt-chat --loop-bptt 1` (zero external crates, zero Python, single-`VkCmd` GPU-resident forward + backward + `lion_slim` update, `mei-blt::patcher::EntropyPatcher` over `target/bonsai_chat_distill.jsonl` + programmatic multi-turn chat):
+
+| Stage / Mode | Arch | Params | `M` (`B x T`) | `patch_tok/s` | `avg_bytes/patch` | `effective_byte_tok/s` | Peak Host RSS | Peak VRAM | Loss (`init -> step80`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **Stage 2 (`<= 100 MiB` RSS, single-buffer)** | `blt-fast` (`d=384, f=1024, 1+2+1, 2L`) | `6.88M` | `2048` (`16x128`) | `19,403.4` | `4.906` | **`95,189.1`** | `59.29 MiB` (`62,169,088 B`) | `200.22 MiB` | `7.7987 -> 0.8323` |
+| **Stage 3 (`<= 300 MiB` RSS, async prefetcher)** | `blt-fast` (`d=384, f=1024, 1+2+1, 2L`) | `6.88M` | `4096` (`32x128`) | `21,936.7` | `4.906` | **`107,616.9`** | `59.76 MiB` (`62,660,608 B`) | `335.36 MiB` | `7.7991 -> 0.5993` |
+| **Stage 3 (`<= 300 MiB` RSS, 18.75M compact)** | `blt-compact` (`d=512, f=1536, 1+4+1, 2L`) | `18.74M` | `4096` (`32x128`) | `10,046.8` | `4.039` | `40,576.9` | `62.34 MiB` (`65,363,968 B`) | `601.02 MiB` | `7.8218 -> 0.9408` |
+| **Stage 3 (`<= 300 MiB` RSS, 100M BLT)** | `100m` (`d=1024, f=3072, 1+7+1, 2L`) | `107.09M` | `128` (`1x128`) | `353.4` | `4.906` | `1,733.9` | `98.43 MiB` (`103,215,104 B`) | `998.47 MiB` | `8.2184 -> 5.1650` (10 steps) |
