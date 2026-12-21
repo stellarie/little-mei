@@ -300,11 +300,13 @@ def download_if_missing(name: str, url: str, dest: Path) -> bool:
 
 
 def encode_turns(trie: CompactTrie, turns):
-    toks, masks = [], []
+    toks, masks = [TOK_BOS], [0]
+    has_turn = False
     for u, a in turns:
         u, a = u.strip(), a.strip()
         if not u or not a:
             continue
+        has_turn = True
         u_ids = trie.encode_str(u)
         a_ids = trie.encode_str(a)
         toks.append(TOK_USER); masks.append(0)
@@ -313,6 +315,9 @@ def encode_turns(trie: CompactTrie, turns):
         toks.append(TOK_ASSISTANT); masks.append(0)
         toks.extend(a_ids); masks.extend([1] * len(a_ids))
         toks.append(TOK_END); masks.append(1)
+    if not has_turn:
+        return [], []
+    toks.append(TOK_EOS); masks.append(0)
     return toks, masks
 
 
@@ -419,14 +424,24 @@ class T2Linear(nn.Module):
     def forward(self, x):
         w = self.weight
         n, k = w.shape
-        pad = (128 - (k % 128)) % 128
-        w_pad = F.pad(w, (0, pad)) if pad else w
-        wb = w_pad.view(n, -1, 128)
-        scale = wb.abs().mean(dim=-1, keepdim=True).clamp(min=1e-6)
-        w_q = (wb / scale).round().clamp(-1.0, 1.0) * scale
-        w_q = w_q.view(n, -1)[:, :k]
+        if k % 128 == 0:
+            wb = w.view(n, -1, 128)
+            scale = wb.abs().mean(dim=-1, keepdim=True).clamp(min=1e-6)
+            w_q = ((wb / scale).round().clamp(-1.0, 1.0) * scale).view(n, k)
+        else:
+            pad = 128 - (k % 128)
+            wb = F.pad(w, (0, pad)).view(n, -1, 128)
+            scale = wb.abs().mean(dim=-1, keepdim=True).clamp(min=1e-6)
+            w_q = ((wb / scale).round().clamp(-1.0, 1.0) * scale).view(n, -1)[:, :k]
         w_ste = w + (w_q - w).detach()
         return F.linear(x, w_ste.to(x.dtype))
+
+
+def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Half-split RoPE matching crates/mei-runtime/src/cpu.rs (theta=10000.0)."""
+    half = x.shape[-1] // 2
+    x1, x2 = x[..., :half], x[..., half:]
+    return torch.cat((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1)
 
 
 class MeiBlock(nn.Module):
@@ -448,12 +463,14 @@ class MeiBlock(nn.Module):
         self.wu = T2Linear(d_model, d_ff)
         self.wd = T2Linear(d_ff, d_model)
 
-    def forward(self, x):
+    def forward(self, x, cos: torch.Tensor, sin: torch.Tensor):
         B, T, D = x.shape
         h = self.norm_attn(x)
         q = self.wq(h).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.wk(h).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = self.wv(h).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        q = apply_rope(q, cos, sin)
+        k = apply_rope(k, cos, sin)
         if self.n_kv_heads != self.n_heads:
             rep = self.n_heads // self.n_kv_heads
             k = k.repeat_interleave(rep, dim=1)
@@ -479,6 +496,12 @@ class LittleMeiModel(nn.Module):
         self.embed = nn.Embedding(cfg["vocab_size"], d)
         nn.init.normal_(self.embed.weight, mean=0.0, std=0.02)
 
+        inv_freq = 1.0 / (10000.0 ** (torch.arange(0, hd, 2, dtype=torch.float32) / hd))
+        t = torch.arange(cfg["context_window"], dtype=torch.float32)
+        freqs = torch.outer(t, inv_freq)
+        self.register_buffer("rope_cos", freqs.cos().view(1, 1, cfg["context_window"], hd // 2), persistent=False)
+        self.register_buffer("rope_sin", freqs.sin().view(1, 1, cfg["context_window"], hd // 2), persistent=False)
+
         self.prelude = nn.ModuleList([MeiBlock(d, f, nh, nkv, hd) for _ in range(cfg["n_prelude"])])
         self.core = nn.ModuleList([MeiBlock(d, f, nh, nkv, hd) for _ in range(cfg["n_core"])])
         self.coda = nn.ModuleList([MeiBlock(d, f, nh, nkv, hd) for _ in range(cfg["n_coda"])])
@@ -495,17 +518,20 @@ class LittleMeiModel(nn.Module):
 
     def forward(self, idx, loops=None, return_hidden=False):
         loops = loops or self.cfg["default_loops"]
+        T = idx.shape[1]
         x = self.embed(idx)
+        cos = self.rope_cos[:, :, :T, :].to(x.dtype)
+        sin = self.rope_sin[:, :, :T, :].to(x.dtype)
         for blk in self.prelude:
-            x = blk(x)
+            x = blk(x, cos, sin)
         x_orig = x
         for lp in range(loops):
             if lp > 0:
                 x = self.norm_loop(x) + x_orig
             for blk in self.core:
-                x = blk(x)
+                x = blk(x, cos, sin)
         for blk in self.coda:
-            x = blk(x)
+            x = blk(x, cos, sin)
         h = self.norm_final(x)
         logits = F.linear(h, self.embed.weight.to(h.dtype))
         if return_hidden:
@@ -514,7 +540,7 @@ class LittleMeiModel(nn.Module):
 
 
 class MeisDataset:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, seed: int = 20261221):
         with path.open("rb") as f:
             hdr = f.read(16)
         magic, self.seq_len, self.num_seqs, _ = struct.unpack("<4sIII", hdr)
@@ -522,6 +548,19 @@ class MeisDataset:
         total = self.seq_len * self.num_seqs
         self.tokens = np.memmap(path, dtype=np.uint16, mode="r", offset=16, shape=(self.num_seqs, self.seq_len))
         self.masks = np.memmap(path, dtype=np.uint8, mode="r", offset=16 + total * 2, shape=(self.num_seqs, self.seq_len))
+        self.rng = np.random.default_rng(seed)
+        self.order = self.rng.permutation(self.num_seqs)
+        self.cursor = 0
+
+    def next_batch(self, batch_size: int, seq_len: int):
+        if self.cursor + batch_size > self.num_seqs:
+            self.order = self.rng.permutation(self.num_seqs)
+            self.cursor = 0
+        idxs = self.order[self.cursor:self.cursor + batch_size]
+        self.cursor += batch_size
+        toks = self.tokens[idxs, :seq_len].astype(np.int64)
+        msks = self.masks[idxs, :seq_len].astype(np.float32)
+        return torch.from_numpy(toks), torch.from_numpy(msks)
 
     def sample_batch(self, batch_size: int, seq_len: int, rng: np.random.Generator):
         idxs = rng.integers(0, self.num_seqs, size=batch_size)
@@ -673,7 +712,7 @@ def export_mei1_cartridge(model: LittleMeiModel, cfg: dict, trie: CompactTrie, o
 
 
 @torch.no_grad()
-def eval_val_loss(model, val_ds: MeisDataset, cfg: dict, batch_size: int, seq_len: int, device, amp_dtype, n_batches: int = 16):
+def eval_val_loss(model, val_ds: MeisDataset, cfg: dict, batch_size: int, seq_len: int, device, amp_dtype, n_batches: int = 8):
     model.eval()
     rng = np.random.default_rng(1337)
     total_ce = 0.0
@@ -705,7 +744,7 @@ def eval_val_loss(model, val_ds: MeisDataset, cfg: dict, batch_size: int, seq_le
 @torch.no_grad()
 def sanity_chat(model, cfg: dict, trie: CompactTrie, device, prompt: str, max_new_tokens: int = 64) -> str:
     model.eval()
-    prefix = [TOK_USER] + trie.encode_str(prompt) + [TOK_END, TOK_ASSISTANT]
+    prefix = [TOK_BOS, TOK_USER] + trie.encode_str(prompt) + [TOK_END, TOK_ASSISTANT]
     ids = list(prefix)
     for _ in range(max_new_tokens):
         x = torch.tensor([ids[-cfg["context_window"]:]], dtype=torch.long, device=device)
@@ -717,16 +756,31 @@ def sanity_chat(model, cfg: dict, trie: CompactTrie, device, prompt: str, max_ne
     return trie.decode_to_string(ids[len(prefix):])
 
 
+def scheduled_jepa_lambda(step: int, total_steps: int, peak_lambda: float) -> float:
+    if peak_lambda <= 0.0 or step < 200:
+        return 0.0
+    if step < 1000:
+        return peak_lambda * ((step - 200) / 800.0)
+    prog = (step - 1000) / max(1, total_steps - 1000)
+    floor = min(0.02, peak_lambda)
+    return floor + (peak_lambda - floor) * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+
 def main():
     ap = argparse.ArgumentParser(description="Train little-mei Looped t2 QAT + LLM-JEPA on CUDA and export MEI1.")
     ap.add_argument("--arch", default="212m", choices=list(ARCH_CONFIGS.keys()))
-    ap.add_argument("--steps", type=int, default=12000)
-    ap.add_argument("--batch-size", type=int, default=64)
-    ap.add_argument("--seq-len", type=int, default=256)
+    ap.add_argument("--steps", type=int, default=4000)
+    ap.add_argument("--batch-size", type=int, default=8)
+    ap.add_argument("--grad-accum", type=int, default=2)
+    ap.add_argument("--seq-len", type=int, default=512)
     ap.add_argument("--lr", type=float, default=3e-4)
-    ap.add_argument("--jepa-lambda", type=float, default=0.2)
+    ap.add_argument("--jepa-lambda", type=float, default=0.1)
     ap.add_argument("--out", default="chat_212m.mei")
     ap.add_argument("--log-every", type=int, default=200)
+    ap.add_argument("--val-every", type=int, default=500)
+    ap.add_argument("--save-ckpt", default="")
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--ckpt-every", type=int, default=500)
     ap.add_argument("--work-dir", default="./mei_work")
     ap.add_argument("--seed", type=int, default=20261221)
     args = ap.parse_args()
@@ -746,14 +800,15 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_bf16 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
     amp_dtype = torch.bfloat16 if use_bf16 else (torch.float16 if torch.cuda.is_available() else torch.float32)
-    print(f"Arch={args.arch} | Device={device} | AMP={amp_dtype} | JEPA={enable_jepa} (lambda={args.jepa_lambda})", flush=True)
-    print(f"Steps={args.steps} | Batch={args.batch_size} | SeqLen={args.seq_len} | LR={args.lr}", flush=True)
+    eff_batch = args.batch_size * args.grad_accum
+    print(f"Arch={args.arch} | Device={device} | AMP={amp_dtype} | RoPE=10000.0 | JEPA={enable_jepa} (peak={args.jepa_lambda})", flush=True)
+    print(f"Steps={args.steps} | Batch={args.batch_size}x{args.grad_accum}={eff_batch} | SeqLen={args.seq_len} | LR={args.lr}", flush=True)
 
     trie = CompactTrie.p0_default()
     print(f"CompactTrie ready: V={len(trie.vocab)}, nodes={len(trie.nodes)}, edges={len(trie.edges)}, bytes={len(trie.to_bytes())}", flush=True)
 
-    train_meis = work_dir / f"public_chat_train_s{args.seq_len}.meis"
-    val_meis = work_dir / f"public_chat_val_s{args.seq_len}.meis"
+    train_meis = work_dir / f"public_chat_v2_bos_train_s{args.seq_len}.meis"
+    val_meis = work_dir / f"public_chat_v2_bos_val_s{args.seq_len}.meis"
     if train_meis.exists() and val_meis.exists():
         print(f"Reusing existing MEIS shards: {train_meis}, {val_meis}", flush=True)
     else:
@@ -761,25 +816,31 @@ def main():
         for fname, url in DATASET_URLS.items():
             download_if_missing(fname, url, data_dir / fname)
 
-        print("Tokenizing with CompactTrie (V=2,048) into 95/5 MEIS shards...", flush=True)
+        print("Tokenizing with CompactTrie (V=2,048, BOS/EOS, 3x multi-turn upsample) into 95/5 MEIS shards...", flush=True)
         t_tok = time.time()
         train_toks, train_masks = [], []
         val_toks, val_masks = [], []
         n_conv = 0
+        n_multiturn = 0
         for idx, turns in enumerate(iter_all_conversations(data_dir)):
             t, m = encode_turns(trie, turns)
             if not t:
                 continue
             n_conv += 1
+            is_multi = len(turns) >= 2
+            if is_multi:
+                n_multiturn += 1
             if idx % 20 == 0:
                 val_toks.extend(t); val_masks.extend(m)
             else:
-                train_toks.extend(t); train_masks.extend(m)
+                reps = 3 if is_multi else 1
+                for _ in range(reps):
+                    train_toks.extend(t); train_masks.extend(m)
             if n_conv % 50000 == 0:
-                print(f"  tokenized {n_conv} conversations ({len(train_toks)/1e6:.2f}M train toks)...", flush=True)
+                print(f"  tokenized {n_conv} conversations ({n_multiturn} multi-turn, {len(train_toks)/1e6:.2f}M train toks)...", flush=True)
         tr_seqs = write_meis_shard(train_meis, args.seq_len, train_toks, train_masks)
         va_seqs = write_meis_shard(val_meis, args.seq_len, val_toks, val_masks)
-        print(f"Tokenized {n_conv} conversations in {time.time() - t_tok:.1f}s -> train={tr_seqs} seqs, val={va_seqs} seqs", flush=True)
+        print(f"Tokenized {n_conv} conversations ({n_multiturn} multi-turn, 3x upsampled) in {time.time() - t_tok:.1f}s -> train={tr_seqs} seqs, val={va_seqs} seqs", flush=True)
 
     model = LittleMeiModel(cfg, enable_jepa=enable_jepa).to(device)
     n_params = sum(p.numel() for p in model.parameters())
@@ -788,20 +849,30 @@ def main():
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.1)
     scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
 
-    train_ds = MeisDataset(train_meis)
-    val_ds = MeisDataset(val_meis)
-    rng = np.random.default_rng(args.seed)
+    start_step = 0
+    ckpt_path = Path(args.save_ckpt) if args.save_ckpt else None
+    if args.resume and ckpt_path is not None and ckpt_path.exists():
+        print(f"Resuming from {ckpt_path} ...", flush=True)
+        state = torch.load(ckpt_path, map_location=device)
+        model.load_state_dict(state["model"], strict=False)
+        optimizer.load_state_dict(state["optimizer"])
+        start_step = int(state["step"])
+        print(f"Resumed at step {start_step}", flush=True)
 
-    init_val_ce, init_val_jepa = eval_val_loss(model, val_ds, cfg, args.batch_size, args.seq_len, device, amp_dtype)
-    print(f"step      0/{args.steps} | val_loss={init_val_ce:.4f} | val_jepa={init_val_jepa:.4f}", flush=True)
+    train_ds = MeisDataset(train_meis, seed=args.seed + start_step)
+    val_ds = MeisDataset(val_meis, seed=1337)
+
+    init_val_ce, init_val_jepa = eval_val_loss(model, val_ds, cfg, args.batch_size, args.seq_len, device, amp_dtype, n_batches=8)
+    print(f"step {start_step:6d}/{args.steps} | val_loss={init_val_ce:.4f} | val_jepa={init_val_jepa:.4f}", flush=True)
 
     model.train()
     t_start = time.time()
     t_log = t_start
     warmup = max(1, int(0.05 * args.steps))
     total_toks_processed = 0
+    toks_per_step = eff_batch * (args.seq_len - 1)
 
-    for step in range(1, args.steps + 1):
+    for step in range(start_step + 1, args.steps + 1):
         if step < warmup:
             lr = args.lr * (step / warmup)
         else:
@@ -810,48 +881,66 @@ def main():
         for pg in optimizer.param_groups:
             pg["lr"] = lr
 
-        toks, masks = train_ds.sample_batch(args.batch_size, args.seq_len, rng)
-        toks = toks.to(device, non_blocking=True)
-        masks = masks.to(device, non_blocking=True)
-
-        x_in = toks[:, :-1]
-        y_tgt = toks[:, 1:]
-        y_msk = masks[:, 1:]
-
+        cur_jepa_lambda = scheduled_jepa_lambda(step, args.steps, args.jepa_lambda) if enable_jepa else 0.0
         optimizer.zero_grad(set_to_none=True)
-        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-            logits, h = model(x_in, return_hidden=True)
-            ce_per_tok = F.cross_entropy(logits.reshape(-1, cfg["vocab_size"]), y_tgt.reshape(-1), reduction="none")
-            loss_ce = (ce_per_tok * y_msk.reshape(-1)).sum() / y_msk.sum().clamp(min=1.0)
 
-            loss_jepa = torch.tensor(0.0, device=device)
-            if enable_jepa and h.size(1) > 2:
-                pred_h = model.jepa_pred(h[:, :-1, :])
-                target_h = h[:, 1:, :].detach()
-                cos_sim = F.cosine_similarity(pred_h.float(), target_h.float(), dim=-1)
-                jepa_msk = y_msk[:, 1:]
-                loss_jepa = ((1.0 - cos_sim) * jepa_msk).sum() / jepa_msk.sum().clamp(min=1.0)
-            loss = loss_ce + (args.jepa_lambda * loss_jepa if enable_jepa else 0.0)
+        last_ce = None
+        last_jepa = None
+        for _ in range(args.grad_accum):
+            toks, masks = train_ds.next_batch(args.batch_size, args.seq_len)
+            toks = toks.to(device, non_blocking=True)
+            masks = masks.to(device, non_blocking=True)
 
-        scaler.scale(loss).backward()
+            x_in = toks[:, :-1]
+            y_tgt = toks[:, 1:]
+            y_msk = masks[:, 1:]
+
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+                logits, h = model(x_in, return_hidden=True)
+                ce_per_tok = F.cross_entropy(logits.reshape(-1, cfg["vocab_size"]), y_tgt.reshape(-1), reduction="none")
+                loss_ce = (ce_per_tok * y_msk.reshape(-1)).sum() / y_msk.sum().clamp(min=1.0)
+
+                loss_jepa = torch.zeros((), device=device, dtype=torch.float32)
+                if cur_jepa_lambda > 0.0 and h.size(1) > 2:
+                    pred_h = model.jepa_pred(h[:, :-1, :])
+                    target_h = h[:, 1:, :].detach()
+                    cos_sim = F.cosine_similarity(pred_h.float(), target_h.float(), dim=-1)
+                    jepa_msk = y_msk[:, 1:]
+                    loss_jepa = ((1.0 - cos_sim) * jepa_msk).sum() / jepa_msk.sum().clamp(min=1.0)
+                loss = (loss_ce + cur_jepa_lambda * loss_jepa) / float(args.grad_accum)
+
+            scaler.scale(loss).backward()
+            last_ce = loss_ce.detach()
+            last_jepa = loss_jepa.detach()
+
         scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         scaler.step(optimizer)
         scaler.update()
 
-        total_toks_processed += args.batch_size * (args.seq_len - 1)
+        total_toks_processed += toks_per_step
 
-        if step == 1 or step % args.log_every == 0 or step == args.steps:
+        need_val = (step % args.val_every == 0) or (step == args.steps)
+        need_log = (step == start_step + 1) or (step % args.log_every == 0) or need_val
+        if need_log:
             dt = time.time() - t_log
-            steps_in_win = 1 if step == 1 else (args.log_every if step % args.log_every == 0 else step % args.log_every)
-            toks_per_s = (args.batch_size * (args.seq_len - 1) * steps_in_win) / max(dt, 1e-6)
-            val_ce, val_jepa = eval_val_loss(model, val_ds, cfg, args.batch_size, args.seq_len, device, amp_dtype)
+            steps_in_win = 1 if step == start_step + 1 else (args.log_every if step % args.log_every == 0 else max(1, step % args.log_every))
+            toks_per_s = (toks_per_step * steps_in_win) / max(dt, 1e-6)
+            val_str = ""
+            if need_val:
+                val_ce, _ = eval_val_loss(model, val_ds, cfg, args.batch_size, args.seq_len, device, amp_dtype, n_batches=8)
+                val_str = f" | val_loss={val_ce:.4f}"
             print(
-                f"step {step:6d}/{args.steps} | train_loss={loss_ce.item():.4f} | jepa_loss={loss_jepa.item():.4f} "
-                f"| val_loss={val_ce:.4f} | lr={lr:.2e} | {toks_per_s/1e3:.1f}k tok/s",
+                f"step {step:6d}/{args.steps} | train_loss={last_ce.item():.4f} | jepa_loss={last_jepa.item():.4f} "
+                f"(lam={cur_jepa_lambda:.3f}){val_str} | lr={lr:.2e} | {toks_per_s/1e3:.1f}k tok/s",
                 flush=True,
             )
             t_log = time.time()
+
+        if ckpt_path is not None and (step % args.ckpt_every == 0 or step == args.steps):
+            ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save({"step": step, "arch": args.arch, "model": model.state_dict(), "optimizer": optimizer.state_dict()}, ckpt_path)
+            print(f"  [saved ckpt] {ckpt_path} (step {step})", flush=True)
 
     total_time = time.time() - t_start
     avg_tok_s = total_toks_processed / max(total_time, 1e-6)

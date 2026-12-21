@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use mei_core::format::{MeiCartridgeRef, SectionId};
 use mei_core::trie::{
-    CompactTrie, TOK_ASSISTANT, TOK_CALL_CODE, TOK_CALL_MATH, TOK_END, TOK_EOS, TOK_ERROR_MATH,
-    TOK_RESULT_CODE, TOK_RESULT_MATH, TOK_USER,
+    CompactTrie, TOK_ASSISTANT, TOK_BOS, TOK_CALL_CODE, TOK_CALL_MATH, TOK_END, TOK_EOS,
+    TOK_ERROR_MATH, TOK_RESULT_CODE, TOK_RESULT_MATH, TOK_USER,
 };
 
 use crate::cpu::CpuRuntime;
@@ -392,7 +392,10 @@ impl<'a> ChatSession<'a> {
     pub fn run_turn(&mut self, user_input: &str, max_tokens: usize) -> Result<ChatTurnResult, String> {
         let t0 = Instant::now();
 
-        let mut prompt_u16 = Vec::with_capacity(user_input.len() + 4);
+        let mut prompt_u16 = Vec::with_capacity(user_input.len() + 5);
+        if self.rt.kv.pos[0] == 0 {
+            prompt_u16.push(TOK_BOS);
+        }
         prompt_u16.push(TOK_USER);
         prompt_u16.extend_from_slice(&self.trie.encode_str(user_input));
         prompt_u16.push(TOK_END);
@@ -422,9 +425,12 @@ impl<'a> ChatSession<'a> {
                 out_tokens.push(call_tok);
                 generated += 1;
 
-                // Collect call payload until TOK_END (capped at 64 tokens)
+                // Collect call payload until TOK_END (capped at 64 tokens or remaining max_tokens)
                 let mut payload_toks = Vec::new();
                 for _ in 0..64 {
+                    if generated >= max_tokens {
+                        break;
+                    }
                     self.rt.decode_step(&[cur_tok as u32], &mut next);
                     cur_tok = sample_token(
                         self.rt.last_logits(),

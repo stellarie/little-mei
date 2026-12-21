@@ -162,6 +162,25 @@ fn choose_threads(m: usize, n: usize, k: usize, max_threads: i32) -> i32 {
 }
 
 #[inline]
+fn apply_rope_inplace(buf: &mut [f32], n_heads: usize, head_dim: usize, pos: usize) {
+    let half = head_dim / 2;
+    let pos_f = pos as f32;
+    let hd_f = head_dim as f32;
+    for i in 0..half {
+        let freq = 1.0f32 / 10000.0f32.powf((2 * i) as f32 / hd_f);
+        let angle = pos_f * freq;
+        let (s, c) = angle.sin_cos();
+        for h in 0..n_heads {
+            let base = h * head_dim;
+            let x1 = buf[base + i];
+            let x2 = buf[base + i + half];
+            buf[base + i] = x1 * c - x2 * s;
+            buf[base + i + half] = x1 * s + x2 * c;
+        }
+    }
+}
+
+#[inline]
 fn rmsnorm_rows(x: &[f32], w: &[f32], out: &mut [f32], batch: usize, d: usize) {
     let eps = 1e-5f32;
     for b in 0..batch {
@@ -304,9 +323,13 @@ impl<'a> CpuRuntime<'a> {
             max_t,
         );
 
-        // 2. Write K, V to ring-buffer Q8 KV cache and compute GQA/MQA attention
+        // 2. Apply RoPE to Q & K at `pos`, write K/V to ring-buffer Q8 KV cache, and compute GQA/MQA attention
         let inv_sqrt_hd = 1.0 / (head_dim as f32).sqrt();
         for b in 0..batch {
+            let pos = self.kv.pos[b];
+            apply_rope_inplace(&mut self.scratch.q[b * d..(b + 1) * d], n_heads, head_dim, pos);
+            apply_rope_inplace(&mut self.scratch.k[b * kv_dim..(b + 1) * kv_dim], n_kv_heads, head_dim, pos);
+
             let k_row = &self.scratch.k[b * kv_dim..(b + 1) * kv_dim];
             let v_row = &self.scratch.v[b * kv_dim..(b + 1) * kv_dim];
             self.kv.write_kv(eff_idx, b, k_row, v_row);
