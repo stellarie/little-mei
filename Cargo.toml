@@ -7,6 +7,7 @@ members = [
     "crates/mei-runtime",
     "crates/mei-train",
     "crates/mei-bonsai",
+    "crates/mei-blt",
 ]
 
 [profile.release]

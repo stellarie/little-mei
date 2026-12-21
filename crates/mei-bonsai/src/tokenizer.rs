@@ -208,6 +208,11 @@ impl GgufTokenizer {
         self.eos_ids.contains(&id)
     }
 
+    /// Looks up a token's ID in O(1) (works for both normal and special tokens).
+    pub fn token_id(&self, token: &str) -> Option<u32> {
+        self.token_to_id.get(token).copied()
+    }
+
     /// Pre-tokenizes normal text into GPT-2/Qwen-style chunks (keeping leading space with words).
     fn pretokenize(text: &str) -> Vec<&str> {
         let mut chunks = Vec::new();
@@ -321,24 +326,102 @@ impl GgufTokenizer {
         out
     }
 
+    /// Appends the raw decoded bytes of a single token to `out` for incremental streaming UTF-8 decoding.
+    /// Skips `<|...|>` control tokens when `skip_special` is true.
+    pub fn decode_token_bytes(&self, id: u32, skip_special: bool, out: &mut Vec<u8>) {
+        let Some(tok) = self.id_to_token.get(id as usize) else {
+            return;
+        };
+        if skip_special && tok.starts_with("<|") && tok.ends_with("|>") {
+            return;
+        }
+        for ch in tok.chars() {
+            if let Some(&b) = self.char_to_byte.get(&ch) {
+                out.push(b);
+            } else {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+
     pub fn decode(&self, ids: &[u32]) -> String {
         let mut bytes = Vec::new();
         for &id in ids {
-            let Some(tok) = self.id_to_token.get(id as usize) else {
-                continue;
-            };
-            if tok.starts_with("<|") && tok.ends_with("|>") {
-                continue;
-            }
-            for ch in tok.chars() {
-                if let Some(&b) = self.char_to_byte.get(&ch) {
-                    bytes.push(b);
-                } else {
-                    let mut buf = [0u8; 4];
-                    bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                }
-            }
+            self.decode_token_bytes(id, true, &mut bytes);
         }
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_tokenizer() -> GgufTokenizer {
+        let (byte_to_char, char_to_byte) = build_gpt2_byte_tables();
+        let space_ch = byte_to_char[b' ' as usize];
+        let b0 = byte_to_char[0xE6];
+        let b1 = byte_to_char[0x97];
+        let b2 = byte_to_char[0xA5];
+        let id_to_token = vec![
+            "hello".to_string(),
+            format!("{space_ch}world"),
+            "<|im_end|>".to_string(),
+            "<tool_call>".to_string(),
+            "</tool_call>".to_string(),
+            format!("{b0}{b1}"),
+            format!("{b2}"),
+        ];
+        let mut token_to_id = HashMap::new();
+        for (i, t) in id_to_token.iter().enumerate() {
+            token_to_id.insert(t.clone(), i as u32);
+        }
+        GgufTokenizer {
+            id_to_token,
+            token_to_id,
+            merges: HashMap::new(),
+            special_tokens: vec![("<|im_end|>".to_string(), 2)],
+            eos_ids: vec![2],
+            byte_to_char,
+            char_to_byte,
+        }
+    }
+
+    #[test]
+    fn token_id_lookup() {
+        let tok = sample_tokenizer();
+        assert_eq!(tok.token_id("hello"), Some(0));
+        assert_eq!(tok.token_id("<|im_end|>"), Some(2));
+        assert_eq!(tok.token_id("<tool_call>"), Some(3));
+        assert_eq!(tok.token_id("</tool_call>"), Some(4));
+        assert_eq!(tok.token_id("<missing>"), None);
+    }
+
+    #[test]
+    fn decode_token_bytes_streaming_and_special() {
+        let tok = sample_tokenizer();
+        let mut out = Vec::new();
+
+        tok.decode_token_bytes(0, true, &mut out);
+        tok.decode_token_bytes(1, true, &mut out);
+        assert_eq!(out, b"hello world");
+
+        // Control token skipped when skip_special=true, included when skip_special=false
+        tok.decode_token_bytes(2, true, &mut out);
+        assert_eq!(out, b"hello world");
+        tok.decode_token_bytes(2, false, &mut out);
+        assert_eq!(out, b"hello world<|im_end|>");
+
+        // Split multi-byte UTF-8 ("日" = E6 97 A5) across two tokens
+        let mut utf8_buf = Vec::new();
+        tok.decode_token_bytes(5, true, &mut utf8_buf);
+        assert!(std::str::from_utf8(&utf8_buf).is_err());
+        tok.decode_token_bytes(6, true, &mut utf8_buf);
+        assert_eq!(std::str::from_utf8(&utf8_buf).unwrap(), "日");
+
+        // Out-of-bounds token ID is a no-op
+        tok.decode_token_bytes(999, false, &mut utf8_buf);
+        assert_eq!(std::str::from_utf8(&utf8_buf).unwrap(), "日");
     }
 }

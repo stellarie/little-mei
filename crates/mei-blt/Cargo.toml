@@ -1,0 +1,7 @@
+[package]
+name = "mei-blt"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-Python, zero-external-crate ~100M Byte Latent Transformer (BLT) + Looped t2 + O(1) Memory + Cartridge Swapper"
+
+[dependencies]

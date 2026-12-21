@@ -765,22 +765,48 @@ impl KvCache {
         let v = (0..cfg.n_layers).map(|_| vec![0.0f32; max_ctx * kv_dim]).collect();
         Self { max_ctx, kv_dim, k, v }
     }
+
+    /// Zeroes KV cache entries from `pos` through `max_ctx` for prefix reuse/truncation.
+    pub fn clear_from(&mut self, pos: usize) {
+        if pos >= self.max_ctx {
+            return;
+        }
+        let start = pos * self.kv_dim;
+        for layer_k in &mut self.k {
+            layer_k[start..].fill(0.0);
+        }
+        for layer_v in &mut self.v {
+            layer_v[start..].fill(0.0);
+        }
+    }
+
+    /// Zeroes the entire KV cache.
+    pub fn reset(&mut self) {
+        self.clear_from(0);
+    }
 }
 
-/// Runs one exact autoregressive token step at sequence position `pos` using `KvCache`.
-/// If `compute_logits` is true, runs final RMSNorm + `lm_head` and returns greedy argmax token ID.
-pub fn forward_token_kv(
+fn forward_token_kv_core(
     ctx: &VkCtx,
     shaders: &mut ShaderLib<'_>,
     model: &BonsaiModel<'_>,
     ws: &BatchWorkspace<'_>,
     kv: &mut KvCache,
     pos: usize,
-    compute_logits: bool,
-) -> Result<Option<u32>, String> {
+    logits_out: Option<&mut [f32]>,
+) -> Result<(), String> {
     assert_eq!(ws.batch, 1);
     if pos >= kv.max_ctx {
         return Err(format!("KV cache overflow: pos={pos} >= max_ctx={}", kv.max_ctx));
+    }
+    if let Some(out) = logits_out.as_deref() {
+        if out.len() != model.cfg.vocab_size {
+            return Err(format!(
+                "logits_out len {} != vocab_size {}",
+                out.len(),
+                model.cfg.vocab_size
+            ));
+        }
     }
 
     let d = model.cfg.d_model as u32;
@@ -1003,9 +1029,9 @@ pub fn forward_token_kv(
         cmd.submit(true)?;
     }
 
-    if !compute_logits {
-        return Ok(None);
-    }
+    let Some(out) = logits_out else {
+        return Ok(());
+    };
 
     cmd.begin(false)?;
     let p_rmsnorm_q = shaders.get("rmsnorm_q")?;
@@ -1024,7 +1050,53 @@ pub fn forward_token_kv(
     cmd.end()?;
     cmd.submit(true)?;
 
-    let logits: Vec<f32> = ws.logits.read_vec(0, model.cfg.vocab_size)?;
+    let bytes = std::mem::size_of_val(out) as u64;
+    let rc = unsafe {
+        little_vk::ffi::vkh_buf_read(
+            ctx.raw(),
+            ws.logits.raw(),
+            0,
+            out.as_mut_ptr() as *mut std::ffi::c_void,
+            bytes,
+        )
+    };
+    if rc != 0 {
+        return Err(little_vk::host::last_error());
+    }
+    Ok(())
+}
+
+/// Runs one exact autoregressive token step at sequence position `pos` using `KvCache`,
+/// writing the resulting logits into preallocated `logits_out` (length `model.cfg.vocab_size`).
+pub fn forward_token_kv_logits(
+    ctx: &VkCtx,
+    shaders: &mut ShaderLib<'_>,
+    model: &BonsaiModel<'_>,
+    ws: &BatchWorkspace<'_>,
+    kv: &mut KvCache,
+    pos: usize,
+    logits_out: &mut [f32],
+) -> Result<(), String> {
+    forward_token_kv_core(ctx, shaders, model, ws, kv, pos, Some(logits_out))
+}
+
+/// Runs one exact autoregressive token step at sequence position `pos` using `KvCache`.
+/// If `compute_logits` is true, runs final RMSNorm + `lm_head` and returns greedy argmax token ID.
+pub fn forward_token_kv(
+    ctx: &VkCtx,
+    shaders: &mut ShaderLib<'_>,
+    model: &BonsaiModel<'_>,
+    ws: &BatchWorkspace<'_>,
+    kv: &mut KvCache,
+    pos: usize,
+    compute_logits: bool,
+) -> Result<Option<u32>, String> {
+    if !compute_logits {
+        forward_token_kv_core(ctx, shaders, model, ws, kv, pos, None)?;
+        return Ok(None);
+    }
+    let mut logits = vec![0.0f32; model.cfg.vocab_size];
+    forward_token_kv_core(ctx, shaders, model, ws, kv, pos, Some(&mut logits))?;
     let mut best_id = 0u32;
     let mut best_val = f32::NEG_INFINITY;
     for (i, &v) in logits.iter().enumerate() {
@@ -1034,4 +1106,49 @@ pub fn forward_token_kv(
         }
     }
     Ok(Some(best_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kv_cache_clear_from_and_reset() {
+        let cfg = BonsaiConfig {
+            arch: "qwen3".to_string(),
+            n_layers: 2,
+            d_model: 16,
+            ffn: 32,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 4,
+            vocab_size: 32,
+            rms_norm_eps: 1e-6,
+            rope_theta: 1_000_000.0,
+            has_qk_norm: true,
+        };
+        let mut kv = KvCache::new(&cfg, 4);
+        for l in 0..2 {
+            kv.k[l].fill(1.5);
+            kv.v[l].fill(-2.5);
+        }
+
+        kv.clear_from(2);
+        let split = 2 * kv.kv_dim;
+        for l in 0..2 {
+            assert!(kv.k[l][..split].iter().all(|&x| x == 1.5));
+            assert!(kv.k[l][split..].iter().all(|&x| x == 0.0));
+            assert!(kv.v[l][..split].iter().all(|&x| x == -2.5));
+            assert!(kv.v[l][split..].iter().all(|&x| x == 0.0));
+        }
+
+        kv.clear_from(10); // out-of-range is a no-op
+        assert!(kv.k[0][..split].iter().all(|&x| x == 1.5));
+
+        kv.reset();
+        for l in 0..2 {
+            assert!(kv.k[l].iter().all(|&x| x == 0.0));
+            assert!(kv.v[l].iter().all(|&x| x == 0.0));
+        }
+    }
 }

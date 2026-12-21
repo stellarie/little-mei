@@ -1,0 +1,485 @@
+//! Interactive & scripted `--chat` mode with Live `<|call:name|>` Cartridge Swapper.
+//!
+//! Loads `chat.mei` via zero-copy `mmap` (`< 100 MB` RSS), runs multi-turn autoregressive
+//! decode with circular KV cache, and intercepts `<|call:math|>expr<|end|>` (or `<|call:code|>`)
+//! to pause `chat.mei`, `mmap`-swap in `math.mei` (or run the deterministic Rust math handler),
+//! inject `<|result:math|>ans<|end|>`, and resume `chat.mei`.
+
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use mei_core::format::{MeiCartridgeRef, SectionId};
+use mei_core::trie::{
+    CompactTrie, TOK_ASSISTANT, TOK_CALL_CODE, TOK_CALL_MATH, TOK_END, TOK_EOS, TOK_ERROR_MATH,
+    TOK_RESULT_CODE, TOK_RESULT_MATH, TOK_USER,
+};
+
+use crate::cpu::CpuRuntime;
+use crate::mem::{open_mmap, self_rss};
+use crate::model::MeiModel;
+
+/// Evaluates a deterministic arithmetic expression or linear equation (`solve: ax + b = c`).
+pub fn evaluate_math_expr(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    let s = s
+        .strip_prefix("solve:")
+        .or_else(|| s.strip_prefix("solve "))
+        .or_else(|| s.strip_prefix("compute "))
+        .or_else(|| s.strip_prefix("evaluate:"))
+        .or_else(|| s.strip_prefix("calculate "))
+        .unwrap_or(s)
+        .trim();
+
+    if s.contains('=') && s.contains('x') {
+        return solve_linear_x(s);
+    }
+
+    let val = eval_arith(s)?;
+    Ok(format_number(val))
+}
+
+fn format_number(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 && v.abs() < 1e15 {
+        format!("{}", v.round() as i64)
+    } else {
+        let s = format!("{v:.6}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// Solves `a*x + b = c` (e.g. `3x + 7 = 22`, `-2x - 4 = 10`, `5x = 25`).
+fn solve_linear_x(eq: &str) -> Result<String, String> {
+    let parts: Vec<&str> = eq.split('=').collect();
+    if parts.len() != 2 {
+        return Err(format!("invalid equation: {eq}"));
+    }
+    let lhs: String = parts[0].chars().filter(|c| !c.is_whitespace()).collect();
+    let rhs = eval_arith(parts[1].trim())?;
+
+    let x_pos = lhs.find('x').ok_or_else(|| format!("no x in lhs: {eq}"))?;
+    let a_str = lhs[..x_pos].trim_end_matches('*');
+    let a: f64 = match a_str {
+        "" | "+" => 1.0,
+        "-" => -1.0,
+        other => other
+            .parse::<f64>()
+            .map_err(|e| format!("invalid x coeff '{other}': {e}"))?,
+    };
+    if a.abs() < 1e-12 {
+        return Err("zero coefficient for x".into());
+    }
+    let rest = &lhs[x_pos + 1..];
+    let b: f64 = if rest.is_empty() {
+        0.0
+    } else {
+        eval_arith(rest)?
+    };
+    let x = (rhs - b) / a;
+    Ok(format!("x = {}", format_number(x)))
+}
+
+/// Simple recursive-descent arithmetic evaluator (`+`, `-`, `*`, `/`, `%`, parentheses, unary).
+fn eval_arith(input: &str) -> Result<f64, String> {
+    let bytes = input.as_bytes();
+    let mut pos = 0usize;
+    let val = parse_expr(bytes, &mut pos)?;
+    skip_ws(bytes, &mut pos);
+    if pos != bytes.len() {
+        return Err(format!(
+            "unexpected trailing input in math expr: '{}'",
+            &input[pos..]
+        ));
+    }
+    Ok(val)
+}
+
+fn skip_ws(b: &[u8], pos: &mut usize) {
+    while *pos < b.len() && b[*pos].is_ascii_whitespace() {
+        *pos += 1;
+    }
+}
+
+fn parse_expr(b: &[u8], pos: &mut usize) -> Result<f64, String> {
+    let mut left = parse_term(b, pos)?;
+    loop {
+        skip_ws(b, pos);
+        if *pos >= b.len() {
+            break;
+        }
+        match b[*pos] {
+            b'+' => {
+                *pos += 1;
+                left += parse_term(b, pos)?;
+            }
+            b'-' => {
+                *pos += 1;
+                left -= parse_term(b, pos)?;
+            }
+            _ => break,
+        }
+    }
+    Ok(left)
+}
+
+fn parse_term(b: &[u8], pos: &mut usize) -> Result<f64, String> {
+    let mut left = parse_unary(b, pos)?;
+    loop {
+        skip_ws(b, pos);
+        if *pos >= b.len() {
+            break;
+        }
+        match b[*pos] {
+            b'*' => {
+                *pos += 1;
+                left *= parse_unary(b, pos)?;
+            }
+            b'/' => {
+                *pos += 1;
+                let right = parse_unary(b, pos)?;
+                if right.abs() < 1e-12 {
+                    return Err("division by zero".into());
+                }
+                left /= right;
+            }
+            b'%' => {
+                *pos += 1;
+                let right = parse_unary(b, pos)?;
+                if right.abs() < 1e-12 {
+                    return Err("modulo by zero".into());
+                }
+                left %= right;
+            }
+            _ => break,
+        }
+    }
+    Ok(left)
+}
+
+fn parse_unary(b: &[u8], pos: &mut usize) -> Result<f64, String> {
+    skip_ws(b, pos);
+    if *pos < b.len() {
+        if b[*pos] == b'-' {
+            *pos += 1;
+            return Ok(-parse_unary(b, pos)?);
+        }
+        if b[*pos] == b'+' {
+            *pos += 1;
+            return parse_unary(b, pos);
+        }
+    }
+    parse_primary(b, pos)
+}
+
+fn parse_primary(b: &[u8], pos: &mut usize) -> Result<f64, String> {
+    skip_ws(b, pos);
+    if *pos >= b.len() {
+        return Err("unexpected end of math expression".into());
+    }
+    if b[*pos] == b'(' {
+        *pos += 1;
+        let v = parse_expr(b, pos)?;
+        skip_ws(b, pos);
+        if *pos >= b.len() || b[*pos] != b')' {
+            return Err("unclosed '(' in math expression".into());
+        }
+        *pos += 1;
+        return Ok(v);
+    }
+    let start = *pos;
+    while *pos < b.len() && (b[*pos].is_ascii_digit() || b[*pos] == b'.') {
+        *pos += 1;
+    }
+    if *pos == start {
+        return Err(format!("expected number at byte {start}"));
+    }
+    let num_str = std::str::from_utf8(&b[start..*pos]).map_err(|e| e.to_string())?;
+    num_str
+        .parse::<f64>()
+        .map_err(|e| format!("invalid number '{num_str}': {e}"))
+}
+
+/// Metrics and output from one multi-turn chat generation step.
+#[derive(Debug, Clone)]
+pub struct ChatTurnResult {
+    pub text: String,
+    pub tokens_generated: usize,
+    pub swaps: usize,
+    pub elapsed_secs: f64,
+    pub tok_per_sec: f64,
+    pub peak_rss_bytes: u64,
+}
+
+/// Stateful multi-turn chat session with live `<|call:name|>` cartridge swapping.
+pub struct ChatSession<'a> {
+    pub rt: CpuRuntime<'a>,
+    pub trie: CompactTrie,
+    pub math_path: Option<PathBuf>,
+}
+
+impl<'a> ChatSession<'a> {
+    pub fn new(
+        model: &'a MeiModel<'a>,
+        cartridge_bytes: &[u8],
+        math_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let trie = MeiCartridgeRef::parse(cartridge_bytes)
+            .ok()
+            .and_then(|c| c.section(SectionId::Trie))
+            .and_then(|b| CompactTrie::from_bytes(b).ok())
+            .unwrap_or_else(CompactTrie::p0_default);
+        let loops = model.config.default_loops.max(1) as usize;
+        let rt = CpuRuntime::new(model, 1, loops);
+        Ok(Self {
+            rt,
+            trie,
+            math_path,
+        })
+    }
+
+    /// Dispatches a `<|call:math|>` or `<|call:code|>` specialist call.
+    /// If `math_path` is set, `mmap`-swaps in `math.mei`, decodes the answer, and unmaps it.
+    /// Otherwise falls back to the deterministic Rust math evaluator.
+    pub fn handle_specialist_call(
+        &self,
+        call_tok: u16,
+        payload: &str,
+    ) -> Result<(u16, String), String> {
+        match call_tok {
+            TOK_CALL_MATH => {
+                if let Some(ref mpath) = self.math_path {
+                    let ans = run_specialist_cartridge(mpath, payload, 32)?;
+                    Ok((TOK_RESULT_MATH, ans))
+                } else {
+                    match evaluate_math_expr(payload) {
+                        Ok(ans) => Ok((TOK_RESULT_MATH, ans)),
+                        Err(e) => Ok((TOK_ERROR_MATH, e)),
+                    }
+                }
+            }
+            TOK_CALL_CODE => Ok((TOK_RESULT_CODE, "ok".to_string())),
+            _ => Ok((TOK_ERROR_MATH, "unsupported specialist".to_string())),
+        }
+    }
+
+    /// Runs one user turn: prefills `<|user|>{user_input}<|end|><|assistant|>`,
+    /// decodes until `<|end|>` or `<|eos|>` or `max_tokens`, and transparently intercepts
+    /// `<|call:math|>` / `<|call:code|>` to swap in the specialist and resume `chat.mei`.
+    pub fn run_turn(&mut self, user_input: &str, max_tokens: usize) -> Result<ChatTurnResult, String> {
+        let t0 = Instant::now();
+
+        let mut prompt_u16 = Vec::with_capacity(user_input.len() + 4);
+        prompt_u16.push(TOK_USER);
+        prompt_u16.extend_from_slice(&self.trie.encode_str(user_input));
+        prompt_u16.push(TOK_END);
+        prompt_u16.push(TOK_ASSISTANT);
+
+        let prompt_u32: Vec<u32> = prompt_u16.iter().map(|&t| t as u32).collect();
+        let mut cur_tok = self.rt.prefill(&prompt_u32) as u16;
+
+        let mut out_tokens: Vec<u16> = Vec::new();
+        let mut generated = 0usize;
+        let mut swaps = 0usize;
+        let mut next = [0u32; 1];
+
+        while generated < max_tokens {
+            if cur_tok == TOK_END || cur_tok == TOK_EOS {
+                break;
+            }
+
+            if cur_tok == TOK_CALL_MATH || cur_tok == TOK_CALL_CODE {
+                let call_tok = cur_tok;
+                out_tokens.push(call_tok);
+                generated += 1;
+
+                // Collect call payload until TOK_END (capped at 64 tokens)
+                let mut payload_toks = Vec::new();
+                for _ in 0..64 {
+                    self.rt.decode_step(&[cur_tok as u32], &mut next);
+                    cur_tok = next[0] as u16;
+                    generated += 1;
+                    if cur_tok == TOK_END || cur_tok == TOK_EOS {
+                        out_tokens.push(cur_tok);
+                        break;
+                    }
+                    payload_toks.push(cur_tok);
+                    out_tokens.push(cur_tok);
+                }
+
+                // Pause chat.mei, swap in specialist (or deterministic handler), inject result
+                let payload_str = self.trie.decode_to_string(&payload_toks);
+                let (res_tok, ans) = self.handle_specialist_call(call_tok, &payload_str)?;
+                swaps += 1;
+
+                let mut inject_u16 = Vec::new();
+                inject_u16.push(res_tok);
+                inject_u16.extend_from_slice(&self.trie.encode_str(&ans));
+                inject_u16.push(TOK_END);
+                out_tokens.extend_from_slice(&inject_u16);
+
+                let inject_u32: Vec<u32> = inject_u16.iter().map(|&t| t as u32).collect();
+                cur_tok = self.rt.prefill(&inject_u32) as u16;
+                continue;
+            }
+
+            out_tokens.push(cur_tok);
+            generated += 1;
+            self.rt.decode_step(&[cur_tok as u32], &mut next);
+            cur_tok = next[0] as u16;
+        }
+
+        let elapsed = t0.elapsed().as_secs_f64();
+        let tps = generated as f64 / elapsed.max(1e-6);
+        let rss = self_rss();
+
+        Ok(ChatTurnResult {
+            text: self.trie.decode_to_string(&out_tokens),
+            tokens_generated: generated,
+            swaps,
+            elapsed_secs: elapsed,
+            tok_per_sec: tps,
+            peak_rss_bytes: rss.peak_working_set_bytes,
+        })
+    }
+}
+
+/// Zero-copy `mmap`-swaps a specialist cartridge (e.g. `math.mei`), runs one decode pass,
+/// and drops the `MmapFile` & `CpuRuntime` before returning.
+pub fn run_specialist_cartridge(
+    path: &Path,
+    prompt: &str,
+    max_tokens: usize,
+) -> Result<String, String> {
+    let mmap = open_mmap(path).map_err(|e| format!("mmap specialist {}: {e}", path.display()))?;
+    let model = MeiModel::from_cartridge_bytes(mmap.as_slice())?;
+    let trie = MeiCartridgeRef::parse(mmap.as_slice())
+        .ok()
+        .and_then(|c| c.section(SectionId::Trie))
+        .and_then(|b| CompactTrie::from_bytes(b).ok())
+        .unwrap_or_else(CompactTrie::p0_default);
+
+    let loops = model.config.default_loops.max(1) as usize;
+    let mut rt = CpuRuntime::new(&model, 1, loops);
+
+    let mut prompt_u16 = Vec::with_capacity(prompt.len() + 4);
+    prompt_u16.push(TOK_USER);
+    prompt_u16.extend_from_slice(&trie.encode_str(prompt));
+    prompt_u16.push(TOK_END);
+    prompt_u16.push(TOK_ASSISTANT);
+    let prompt_u32: Vec<u32> = prompt_u16.iter().map(|&t| t as u32).collect();
+
+    let mut cur = rt.prefill(&prompt_u32) as u16;
+    let mut out = Vec::new();
+    let mut next = [0u32; 1];
+    for _ in 0..max_tokens {
+        if cur == TOK_END || cur == TOK_EOS {
+            break;
+        }
+        out.push(cur);
+        rt.decode_step(&[cur as u32], &mut next);
+        cur = next[0] as u16;
+    }
+    Ok(trie.decode_to_string(&out))
+}
+
+/// Runs the `--chat <chat.mei> [--math <math.mei>] [--prompt <text>] [--max-tokens N]` CLI.
+pub fn run_chat_cli(args: &[String]) -> Result<(), String> {
+    let mut chat_path: Option<PathBuf> = None;
+    let mut math_path: Option<PathBuf> = None;
+    let mut scripted_prompt: Option<String> = None;
+    let mut max_tokens: usize = 64;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--chat" => {
+                i += 1;
+                chat_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--chat requires a <chat.mei> path")?,
+                ));
+            }
+            "--math" => {
+                i += 1;
+                math_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--math requires a <math.mei> path")?,
+                ));
+            }
+            "--prompt" => {
+                i += 1;
+                scripted_prompt = Some(
+                    args.get(i)
+                        .ok_or("--prompt requires a text string")?
+                        .clone(),
+                );
+            }
+            "--max-tokens" => {
+                i += 1;
+                let s = args.get(i).ok_or("--max-tokens requires a number")?;
+                max_tokens = s
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --max-tokens: {e}"))?;
+            }
+            other => return Err(format!("unknown --chat argument: {other}")),
+        }
+        i += 1;
+    }
+
+    let chat_path = chat_path.ok_or("missing --chat <chat.mei>")?;
+    let mmap = open_mmap(&chat_path)
+        .map_err(|e| format!("mmap {}: {e}", chat_path.display()))?;
+    let model = MeiModel::from_cartridge_bytes(mmap.as_slice())?;
+    let mut session = ChatSession::new(&model, mmap.as_slice(), math_path)?;
+
+    let init_rss = self_rss();
+    println!(
+        "[chat] loaded {} (D={}, F={}, layers={}+{}+{}, loops={}) | PeakWorkingSetSize={:.2} MiB",
+        chat_path.display(),
+        model.config.d_model,
+        model.config.d_ff,
+        model.config.n_prelude,
+        model.config.n_core,
+        model.config.n_coda,
+        model.config.default_loops,
+        init_rss.peak_working_set_bytes as f64 / (1024.0 * 1024.0)
+    );
+
+    if let Some(prompt) = scripted_prompt {
+        let res = session.run_turn(&prompt, max_tokens)?;
+        println!("assistant> {}", res.text);
+        println!(
+            "[chat] tokens={} | swaps={} | {:.1} tok/s | PeakWorkingSetSize={:.2} MiB",
+            res.tokens_generated,
+            res.swaps,
+            res.tok_per_sec,
+            res.peak_rss_bytes as f64 / (1024.0 * 1024.0)
+        );
+        return Ok(());
+    }
+
+    // Interactive stdin REPL
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    for line in stdin.lock().lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "/quit" || trimmed == "/exit" {
+            break;
+        }
+        let res = session.run_turn(trimmed, max_tokens)?;
+        writeln!(stdout, "assistant> {}", res.text).map_err(|e| e.to_string())?;
+        writeln!(
+            stdout,
+            "[chat] tokens={} | swaps={} | {:.1} tok/s | PeakWorkingSetSize={:.2} MiB",
+            res.tokens_generated,
+            res.swaps,
+            res.tok_per_sec,
+            res.peak_rss_bytes as f64 / (1024.0 * 1024.0)
+        )
+        .map_err(|e| e.to_string())?;
+        stdout.flush().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}

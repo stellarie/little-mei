@@ -1,3 +1,4 @@
+pub mod chat;
 pub mod cpu;
 pub mod ffi;
 pub mod mem;
@@ -91,6 +92,56 @@ mod tests {
             "PeakWorkingSetSize {} exceeded 90 MiB limit {}",
             rss.peak_working_set_bytes,
             limit
+        );
+    }
+
+    #[test]
+    fn deterministic_math_handler_and_live_cartridge_swapper() {
+        use crate::chat::{evaluate_math_expr, ChatSession};
+        use mei_core::trie::{TOK_CALL_MATH, TOK_RESULT_MATH};
+
+        assert_eq!(evaluate_math_expr("12 + 34 * 2").unwrap(), "80");
+        assert_eq!(evaluate_math_expr("(100 - 25) / 3").unwrap(), "25");
+        assert_eq!(evaluate_math_expr("solve: 3x + 7 = 22").unwrap(), "x = 5");
+        assert_eq!(evaluate_math_expr("solve: -2x - 4 = 10").unwrap(), "x = -7");
+
+        // Create two synthetic 4M cartridges (chat.mei and math.mei) and test live mmap swap
+        let cfg = compact_4m_config();
+        let target = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target");
+        let chat_path = target.join("test_chat_swap.mei");
+        let math_path = target.join("test_math_swap.mei");
+        write_synthetic_cartridge(&cfg, &chat_path).expect("write chat.mei");
+        write_synthetic_cartridge(&cfg, &math_path).expect("write math.mei");
+
+        let mmap = open_mmap(&chat_path).expect("mmap chat.mei");
+        let model = MeiModel::from_cartridge_bytes(mmap.as_slice()).expect("parse chat.mei");
+
+        // 1. Deterministic fallback (no math.mei)
+        let session_det =
+            ChatSession::new(&model, mmap.as_slice(), None).expect("init det session");
+        let (tok, ans) = session_det
+            .handle_specialist_call(TOK_CALL_MATH, "solve: 4x + 8 = 20")
+            .expect("det math call");
+        assert_eq!(tok, TOK_RESULT_MATH);
+        assert_eq!(ans, "x = 3");
+
+        // 2. Live mmap-swap to math.mei + multi-turn chat decode
+        let mut session_swap = ChatSession::new(&model, mmap.as_slice(), Some(math_path))
+            .expect("init swap session");
+        let (tok2, _ans2) = session_swap
+            .handle_specialist_call(TOK_CALL_MATH, "2 + 2")
+            .expect("mmap-swapped math.mei call");
+        assert_eq!(tok2, TOK_RESULT_MATH);
+
+        let turn = session_swap.run_turn("Hello!", 8).expect("run chat turn");
+        assert!(turn.tokens_generated <= 8);
+        assert!(
+            turn.peak_rss_bytes <= 100 * 1024 * 1024,
+            "PeakWorkingSetSize {} exceeded 100 MiB",
+            turn.peak_rss_bytes
         );
     }
 }

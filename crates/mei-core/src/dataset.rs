@@ -6,8 +6,8 @@
 //! assistant-only loss masks (`1` = loss-active assistant tokens, `0` = masked).
 
 use crate::trie::{
-    CompactTrie, TOK_ASSISTANT, TOK_BOS, TOK_CALL_CODE, TOK_CALL_MATH, TOK_END, TOK_EOS, TOK_PAD,
-    TOK_RESULT_CODE, TOK_RESULT_MATH, TOK_USER,
+    CompactTrie, TOK_ASSISTANT, TOK_BOS, TOK_CALL_ARCH, TOK_CALL_CODE, TOK_CALL_MATH, TOK_END,
+    TOK_EOS, TOK_PAD, TOK_RESULT_ARCH, TOK_RESULT_CODE, TOK_RESULT_MATH, TOK_USER,
 };
 
 const SHARD_MAGIC: [u8; 4] = *b"MEIS";
@@ -55,6 +55,100 @@ pub enum SampleKind {
     Code,
     RoutingCall,
     RoutingDirect,
+    ChatMultiTurn,
+}
+
+/// Specialist target for `<|call:*|>` / `<|result:*|>` spans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallTarget {
+    Math,
+    Code,
+    Arch,
+}
+
+impl CallTarget {
+    #[inline]
+    pub fn call_token(self) -> u16 {
+        match self {
+            CallTarget::Math => TOK_CALL_MATH,
+            CallTarget::Code => TOK_CALL_CODE,
+            CallTarget::Arch => TOK_CALL_ARCH,
+        }
+    }
+
+    #[inline]
+    pub fn result_token(self) -> u16 {
+        match self {
+            CallTarget::Math => TOK_RESULT_MATH,
+            CallTarget::Code => TOK_RESULT_CODE,
+            CallTarget::Arch => TOK_RESULT_ARCH,
+        }
+    }
+}
+
+/// A single turn in a multi-turn chat dialogue, with optional specialist call/result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatTurn {
+    pub user: String,
+    pub assistant: String,
+    pub call: Option<(CallTarget, String, String)>,
+}
+
+/// Encodes a multi-turn chat dialogue into a `PackedSample` with strict assistant-only loss masking.
+///
+/// Mask rules:
+/// - `TOK_BOS`, `TOK_USER`, user text, `TOK_END` (user), `TOK_ASSISTANT`: mask `0`
+/// - Optional `TOK_CALL_*`, call payload, `TOK_END` (call): mask `1`
+/// - Optional `TOK_RESULT_*`, result payload, `TOK_END` (result): mask `0`
+/// - Assistant text, `TOK_END` (assistant), final `TOK_EOS`: mask `1`
+pub fn encode_dialogue(trie: &CompactTrie, turns: &[ChatTurn], kind: SampleKind) -> PackedSample {
+    let mut tokens = Vec::new();
+    let mut mask = Vec::new();
+
+    tokens.push(TOK_BOS);
+    mask.push(0);
+
+    for turn in turns {
+        tokens.push(TOK_USER);
+        mask.push(0);
+        let u_enc = trie.encode_str(&turn.user);
+        tokens.extend_from_slice(&u_enc);
+        mask.resize(mask.len() + u_enc.len(), 0);
+        tokens.push(TOK_END);
+        mask.push(0);
+
+        tokens.push(TOK_ASSISTANT);
+        mask.push(0);
+
+        if let Some((target, call_payload, result_payload)) = &turn.call {
+            tokens.push(target.call_token());
+            mask.push(1);
+            let c_enc = trie.encode_str(call_payload);
+            tokens.extend_from_slice(&c_enc);
+            mask.resize(mask.len() + c_enc.len(), 1);
+            tokens.push(TOK_END);
+            mask.push(1);
+
+            tokens.push(target.result_token());
+            mask.push(0);
+            let r_enc = trie.encode_str(result_payload);
+            tokens.extend_from_slice(&r_enc);
+            mask.resize(mask.len() + r_enc.len(), 0);
+            tokens.push(TOK_END);
+            mask.push(0);
+        }
+
+        let a_enc = trie.encode_str(&turn.assistant);
+        tokens.extend_from_slice(&a_enc);
+        mask.resize(mask.len() + a_enc.len(), 1);
+        tokens.push(TOK_END);
+        mask.push(1);
+    }
+
+    tokens.push(TOK_EOS);
+    mask.push(1);
+
+    PackedSample { kind, tokens, mask }
 }
 
 /// A single tokenized training sample with aligned assistant-only loss mask.
@@ -437,6 +531,364 @@ impl<'a> DatasetGenerator<'a> {
         }
         out
     }
+
+    /// Generates a diverse multi-turn chat, reasoning, concept-explanation, or routing dialogue.
+    pub fn gen_multiturn_chat_sample(&mut self) -> PackedSample {
+        let cat = self.rng.range_u64(0, 5);
+        let turns = match cat {
+            0 => self.build_memory_recall_dialogue(),
+            1 => self.build_reasoning_dialogue(),
+            2 => self.build_concept_dialogue(),
+            3 => self.build_multiturn_routing_call_dialogue(),
+            _ => self.build_multiturn_direct_dialogue(),
+        };
+        encode_dialogue(self.trie, &turns, SampleKind::ChatMultiTurn)
+    }
+
+    /// Generates a balanced corpus for `100M` `chat.mei` training (multi-turn chat,
+    /// step-by-step reasoning, concept explanations, and positive/negative routing).
+    pub fn gen_chat_100m_corpus(&mut self, count: usize) -> Vec<PackedSample> {
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let sample = if i % 6 == 5 {
+                self.gen_routing_call_sample()
+            } else {
+                self.gen_multiturn_chat_sample()
+            };
+            out.push(sample);
+        }
+        out
+    }
+
+    fn pick<'b, T>(&mut self, items: &'b [T]) -> &'b T {
+        let idx = self.rng.range_u64(0, items.len() as u64) as usize;
+        &items[idx]
+    }
+
+    fn build_memory_recall_dialogue(&mut self) -> Vec<ChatTurn> {
+        const NAMES: &[&str] = &["Stella", "Mari", "Chloe", "Sherry", "Yuu", "Momo", "Kenji", "Aoi", "Rin", "Sora"];
+        const LANGS: &[&str] = &["Rust", "C", "GLSL", "Python", "Zig", "C++"];
+        const PROJECTS: &[&str] = &[
+            "a 100 MB AI engine",
+            "a Vulkan compute kernel",
+            "a chess engine",
+            "a compact OCR pipeline",
+            "a ternary neural network",
+            "a zero-copy tensor loader",
+        ];
+        const GPUS: &[&str] = &["RX 6600", "RTX 3060", "Arc A750", "M2 Mac", "integrated GPU"];
+
+        let name = *self.pick(NAMES);
+        let lang = *self.pick(LANGS);
+        let proj = *self.pick(PROJECTS);
+        let gpu = *self.pick(GPUS);
+        let budget_mb = self.rng.range_i64(64, 512);
+
+        vec![
+            ChatTurn {
+                user: format!("Hi! I'm {name}, and I'm building {proj} in {lang} targeting an {gpu}."),
+                assistant: format!(
+                    "Hi {name}! Building {proj} in {lang} for an {gpu} sounds awesome. How can I help?"
+                ),
+                call: None,
+            },
+            ChatTurn {
+                user: format!("My strict RAM budget is {budget_mb} MB. Can you remember that?"),
+                assistant: format!(
+                    "Got it, {name}—I will keep your {budget_mb} MB RAM budget in mind."
+                ),
+                call: None,
+            },
+            ChatTurn {
+                user: "Quick check: what is my name, language, and RAM budget?".into(),
+                assistant: format!(
+                    "Your name is {name}, you are using {lang}, and your RAM budget is {budget_mb} MB."
+                ),
+                call: None,
+            },
+        ]
+    }
+
+    fn build_reasoning_dialogue(&mut self) -> Vec<ChatTurn> {
+        let mode = self.rng.range_u64(0, 3);
+        match mode {
+            0 => {
+                // Transitive ordering + follow-up
+                const TRIPLES: &[(&str, &str, &str)] = &[
+                    ("Alice", "Bob", "Cara"),
+                    ("Nova", "Pixel", "Spark"),
+                    ("Alpha", "Beta", "Gamma"),
+                    ("Red", "Blue", "Green"),
+                ];
+                let &(a, b, c) = self.pick(TRIPLES);
+                vec![
+                    ChatTurn {
+                        user: format!("{a} is faster than {b}, and {b} is faster than {c}. Who is the fastest?"),
+                        assistant: format!(
+                            "Step 1: {a} > {b}. Step 2: {b} > {c}. By transitivity, {a} > {b} > {c}, so {a} is the fastest."
+                        ),
+                        call: None,
+                    },
+                    ChatTurn {
+                        user: format!("And who is the slowest among {a}, {b}, and {c}?"),
+                        assistant: format!(
+                            "Since {a} > {b} > {c}, {c} is the slowest."
+                        ),
+                        call: None,
+                    },
+                ]
+            }
+            1 => {
+                // Memory / bandwidth reasoning + follow-up
+                let params_m = self.rng.range_i64(20, 200);
+                let bits = if self.rng.range_u64(0, 2) == 0 { 2 } else { 4 };
+                let bytes_mb = (params_m * bits) / 8;
+                let doubled_mb = bytes_mb * 2;
+                vec![
+                    ChatTurn {
+                        user: format!(
+                            "Roughly how many MB do {params_m}M weights take at {bits} bits per weight?"
+                        ),
+                        assistant: format!(
+                            "Step 1: {bits} bits is {bits}/8 bytes per weight. Step 2: {params_m}M * {bits} / 8 = {bytes_mb} MB."
+                        ),
+                        call: None,
+                    },
+                    ChatTurn {
+                        user: "What if we double the parameter count at the same bit-width?".into(),
+                        assistant: format!(
+                            "Doubling the parameters doubles the weight footprint to {doubled_mb} MB."
+                        ),
+                        call: None,
+                    },
+                ]
+            }
+            _ => {
+                // Schedule / elapsed time reasoning + follow-up
+                let start_h = self.rng.range_i64(8, 16);
+                let dur_h = self.rng.range_i64(2, 5);
+                let end_h = start_h + dur_h;
+                let extra_h = self.rng.range_i64(1, 3);
+                let final_h = end_h + extra_h;
+                vec![
+                    ChatTurn {
+                        user: format!(
+                            "A training run starts at {start_h}:00 and takes {dur_h} hours. When does it finish?"
+                        ),
+                        assistant: format!(
+                            "Step 1: add {dur_h} hours to {start_h}:00. It finishes at {end_h}:00."
+                        ),
+                        call: None,
+                    },
+                    ChatTurn {
+                        user: format!("If evaluation adds {extra_h} more hours, when is everything done?"),
+                        assistant: format!(
+                            "Adding {extra_h} hours to {end_h}:00 gives {final_h}:00."
+                        ),
+                        call: None,
+                    },
+                ]
+            }
+        }
+    }
+
+    fn build_concept_dialogue(&mut self) -> Vec<ChatTurn> {
+        const CONCEPTS: &[(&str, &str, &str, &str)] = &[
+            (
+                "Explain KV caching in one short paragraph.",
+                "A KV cache stores past key and value tensors during autoregressive decoding so the model only computes attention for the new token instead of reprocessing the whole prompt.",
+                "What is the main trade-off of a KV cache?",
+                "It trades extra memory (VRAM or RAM) for much faster token generation.",
+            ),
+            (
+                "What is ternary weight quantization?",
+                "Ternary quantization restricts weights to three values (-1, 0, +1) with a block scale, replacing expensive floating-point multiplies with lightweight additions and bit operations.",
+                "Why is it good for small local GPUs?",
+                "It shrinks weight size by ~16x compared to FP32 and cuts memory bandwidth traffic dramatically.",
+            ),
+            (
+                "What does RoPE do in a Transformer?",
+                "Rotary Position Embeddings (RoPE) rotate query and key vectors by position-dependent angles so attention dot products naturally encode relative token distances.",
+                "Does RoPE add learnable parameters?",
+                "No, RoPE uses deterministic sine and cosine rotations with zero extra learnable weights.",
+            ),
+            (
+                "Why use memory-mapped files (mmap) for model weights?",
+                "Memory mapping lets the OS map a weight file directly into virtual address space, enabling fast startup and zero-copy reads without duplicating the file in RAM.",
+                "What alignment helps mmap SIMD loads?",
+                "Aligning tensors to 64 or 128 bytes ensures clean cache-line and vector loads.",
+            ),
+            (
+                "Explain the difference between latency and throughput.",
+                "Latency is the time to finish one request (like milliseconds per token), while throughput is the total work completed per second across one or many requests.",
+                "How does batching affect them?",
+                "Larger batches usually increase throughput while slightly increasing per-request latency.",
+            ),
+            (
+                "What is assistant-only loss masking in chat fine-tuning?",
+                "Assistant-only loss masking sets the loss weight to 0 on user prompts and tool results, and to 1 only on assistant output tokens.",
+                "Why not compute loss on user prompts?",
+                "Masking user turns prevents the model from wasting capacity memorizing prompts instead of learning good replies.",
+            ),
+        ];
+
+        let &(q1, a1, q2, a2) = self.pick(CONCEPTS);
+        vec![
+            ChatTurn {
+                user: q1.into(),
+                assistant: a1.into(),
+                call: None,
+            },
+            ChatTurn {
+                user: q2.into(),
+                assistant: a2.into(),
+                call: None,
+            },
+        ]
+    }
+
+    fn build_multiturn_routing_call_dialogue(&mut self) -> Vec<ChatTurn> {
+        let target_idx = self.rng.range_u64(0, 3);
+        match target_idx {
+            0 => {
+                // Math specialist routing in turn 2
+                let a = self.rng.range_i64(3, 19);
+                let x = self.rng.range_i64(2, 35);
+                let b = self.rng.range_i64(1, 50);
+                let c = a * x + b;
+                vec![
+                    ChatTurn {
+                        user: "Hi! I have a quick algebra problem for you.".into(),
+                        assistant: "Sure! Send the equation over and I will solve it.".into(),
+                        call: None,
+                    },
+                    ChatTurn {
+                        user: format!("Solve {a}x + {b} = {c} for x."),
+                        assistant: format!("The exact solution is x = {x}."),
+                        call: Some((
+                            CallTarget::Math,
+                            format!("solve: {a}x + {b} = {c}"),
+                            format!("x = {x}"),
+                        )),
+                    },
+                ]
+            }
+            1 => {
+                // Code specialist routing in turn 2
+                const CODE_TASKS: &[(&str, &str, &str, &str)] = &[
+                    (
+                        "Write a Rust function min_i64(a, b).",
+                        "rust: min_i64(a, b)",
+                        "pub fn min_i64(a: i64, b: i64) -> i64 { if a < b { a } else { b } }",
+                        "Here is `min_i64` in Rust:\npub fn min_i64(a: i64, b: i64) -> i64 { if a < b { a } else { b } }",
+                    ),
+                    (
+                        "Write a C function square_i32(x).",
+                        "c: square_i32(x)",
+                        "int square_i32(int x) { return x * x; }",
+                        "Here is `square_i32` in C:\nint square_i32(int x) { return x * x; }",
+                    ),
+                    (
+                        "Write a Rust function abs_i64(x).",
+                        "rust: abs_i64(x)",
+                        "pub fn abs_i64(x: i64) -> i64 { if x < 0 { -x } else { x } }",
+                        "Here is `abs_i64` in Rust:\npub fn abs_i64(x: i64) -> i64 { if x < 0 { -x } else { x } }",
+                    ),
+                ];
+                let &(u2, payload, res, reply) = self.pick(CODE_TASKS);
+                vec![
+                    ChatTurn {
+                        user: "Hey, can you help me write a small helper function?".into(),
+                        assistant: "Of course! Tell me the language and function signature.".into(),
+                        call: None,
+                    },
+                    ChatTurn {
+                        user: u2.into(),
+                        assistant: reply.into(),
+                        call: Some((CallTarget::Code, payload.into(), res.into())),
+                    },
+                ]
+            }
+            _ => {
+                // Arch specialist routing in turn 2
+                const ARCH_TASKS: &[(&str, &str, &str, &str)] = &[
+                    (
+                        "Design the memory layout for a 100M ternary model cartridge.",
+                        "arch: 100M ternary cartridge layout",
+                        "128B-aligned MEI1 header + 2K trie + packed 2-bit block weights (~25 MB)",
+                        "Use a 128-byte aligned MEI1 header, a 2K compact trie table, and packed 2-bit ternary weight blocks (~25 MB total).",
+                    ),
+                    (
+                        "How should we split chat, math, and code specialists in little-mei?",
+                        "arch: little-mei specialist routing topology",
+                        "Always-resident chat.mei router + on-demand mmap math.mei / code.mei / arch.mei cartridges",
+                        "Keep `chat.mei` resident as the conversational router and mmap `math.mei`, `code.mei`, or `arch.mei` on demand when a call token fires.",
+                    ),
+                    (
+                        "Plan a zero-copy Vulkan compute pipeline for batched PQ2_0 GEMM.",
+                        "arch: Vulkan batched PQ2_0 GEMM pipeline",
+                        "Pre-uploaded device-local PQ2_0 weights + shared-memory tile unpack + single command buffer submission",
+                        "Keep PQ2_0 weights device-local, unpack 2-bit tiles in shared memory, and submit the full forward pass in one command buffer.",
+                    ),
+                ];
+                let &(u2, payload, res, reply) = self.pick(ARCH_TASKS);
+                vec![
+                    ChatTurn {
+                        user: "I need help planning a systems architecture.".into(),
+                        assistant: "Sure—tell me the system and constraints, and I will route it to the architecture specialist.".into(),
+                        call: None,
+                    },
+                    ChatTurn {
+                        user: u2.into(),
+                        assistant: reply.into(),
+                        call: Some((CallTarget::Arch, payload.into(), res.into())),
+                    },
+                ]
+            }
+        }
+    }
+
+    fn build_multiturn_direct_dialogue(&mut self) -> Vec<ChatTurn> {
+        const DIRECT_DIALOGUES: &[(&str, &str, &str, &str)] = &[
+            (
+                "Hello! Who are you?",
+                "Hello! I am a compact local assistant designed for clear chat, reasoning, and smart specialist routing.",
+                "Do you call a specialist for every message?",
+                "No—I answer greetings, explanations, and everyday questions directly, and only call a specialist when needed.",
+            ),
+            (
+                "What does 'architecture' mean in software engineering?",
+                "Software architecture is the high-level structure of a system: its major components, boundaries, data flow, and key trade-offs.",
+                "Thanks, that makes sense!",
+                "Glad it helped! Let me know if you want to design a specific system.",
+            ),
+            (
+                "Why is Rust popular for systems programming?",
+                "Rust gives C-like speed and direct memory control while preventing data races and use-after-free bugs at compile time.",
+                "Is it good for small AI runtimes?",
+                "Yes—Rust pairs well with Vulkan and SIMD for tiny, dependency-light inference engines.",
+            ),
+            (
+                "Can you greet me in one short sentence?",
+                "Hello! Ready to build something fast and clean today.",
+                "Awesome, let's get started.",
+                "Sounds good—what are we working on first?",
+            ),
+        ];
+        let &(u1, a1, u2, a2) = self.pick(DIRECT_DIALOGUES);
+        vec![
+            ChatTurn {
+                user: u1.into(),
+                assistant: a1.into(),
+                call: None,
+            },
+            ChatTurn {
+                user: u2.into(),
+                assistant: a2.into(),
+                call: None,
+            },
+        ]
+    }
 }
 
 #[cfg(test)]
@@ -522,5 +974,46 @@ mod tests {
                 assert_eq!(m, 0, "TOK_PAD must always have mask 0");
             }
         }
+    }
+
+    #[test]
+    fn multiturn_chat_corpus_masking_and_arch_routing() {
+        let trie = CompactTrie::p0_default();
+        let mut gen = DatasetGenerator::new(&trie, 2026);
+        let corpus = gen.gen_chat_100m_corpus(60);
+
+        let mut saw_arch_call = false;
+        let mut saw_multiturn = false;
+        for sample in &corpus {
+            assert_eq!(sample.tokens.len(), sample.mask.len());
+            assert_eq!(sample.tokens[0], TOK_BOS);
+            assert_eq!(sample.mask[0], 0);
+            assert_eq!(*sample.tokens.last().unwrap(), TOK_EOS);
+            assert_eq!(*sample.mask.last().unwrap(), 1);
+
+            let user_turns = sample.tokens.iter().filter(|&&t| t == TOK_USER).count();
+            if user_turns >= 2 {
+                saw_multiturn = true;
+            }
+            if sample.tokens.contains(&TOK_CALL_ARCH) && sample.tokens.contains(&TOK_RESULT_ARCH) {
+                saw_arch_call = true;
+            }
+            // Every TOK_USER and TOK_ASSISTANT control token must be masked (0)
+            for (&tok, &m) in sample.tokens.iter().zip(sample.mask.iter()) {
+                if tok == TOK_USER || tok == TOK_ASSISTANT || tok == TOK_RESULT_MATH || tok == TOK_RESULT_CODE || tok == TOK_RESULT_ARCH {
+                    assert_eq!(m, 0);
+                }
+                if tok == TOK_CALL_MATH || tok == TOK_CALL_CODE || tok == TOK_CALL_ARCH {
+                    assert_eq!(m, 1);
+                }
+            }
+        }
+        assert!(saw_multiturn, "corpus must contain multi-turn dialogues");
+        assert!(saw_arch_call, "corpus must contain <|call:arch|> routing samples");
+
+        let shard = PackedShard::pack(&corpus, 256);
+        let bytes = shard.to_bytes();
+        let restored = PackedShard::from_bytes(&bytes).expect("roundtrip");
+        assert_eq!(shard, restored);
     }
 }

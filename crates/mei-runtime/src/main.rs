@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use little_vk::host::VkCtx;
 use mei_core::format::MeiConfig;
+use mei_runtime::chat::run_chat_cli;
 use mei_runtime::cpu::CpuRuntime;
 use mei_runtime::ffi;
 use mei_runtime::mem::{open_mmap, self_rss};
@@ -152,6 +153,7 @@ fn main() -> Result<(), String> {
     let sub = args.get(1).map(|s| s.as_str()).unwrap_or("bench");
 
     match sub {
+        "--chat" | "chat" => run_chat_cli(&args[1..]),
         "rss-gate" => run_p5_rss_gate(),
         "bench" => {
             println!(
