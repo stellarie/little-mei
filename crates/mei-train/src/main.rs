@@ -36,6 +36,10 @@ struct CliArgs {
     ram_budget_mb: usize,
     batch_size: Option<usize>,
     seq_len: Option<usize>,
+    save_ckpt: Option<PathBuf>,
+    resume: Option<PathBuf>,
+    ckpt_every: usize,
+    init_mei: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -56,6 +60,10 @@ fn parse_args() -> Result<CliArgs, String> {
         ram_budget_mb: 100,
         batch_size: None,
         seq_len: None,
+        save_ckpt: None,
+        resume: None,
+        ckpt_every: 0,
+        init_mei: None,
     };
 
     let mut i = 0;
@@ -140,12 +148,38 @@ fn parse_args() -> Result<CliArgs, String> {
                 let s = args.get(i).ok_or("--seq-len requires a number")?;
                 cli.seq_len = Some(s.parse::<usize>().map_err(|e| format!("invalid --seq-len: {e}"))?);
             }
+            "--save-ckpt" => {
+                i += 1;
+                cli.save_ckpt = Some(PathBuf::from(
+                    args.get(i).ok_or("--save-ckpt requires a path")?,
+                ));
+            }
+            "--resume" => {
+                i += 1;
+                cli.resume = Some(PathBuf::from(
+                    args.get(i).ok_or("--resume requires a path")?,
+                ));
+            }
+            "--ckpt-every" => {
+                i += 1;
+                let s = args.get(i).ok_or("--ckpt-every requires a number")?;
+                cli.ckpt_every = s
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --ckpt-every: {e}"))?;
+            }
+            "--init-mei" => {
+                i += 1;
+                cli.init_mei = Some(PathBuf::from(
+                    args.get(i).ok_or("--init-mei requires a path")?,
+                ));
+            }
             "--help" | "-h" => {
                 println!(
                     "Usage: mei-train [--arch micro|blt-compact|100m] [--blt-chat] [--jsonl <path>] \
                      [--train-shard <path.meis>] [--val-shard <path.meis>] [--out <path.mei>] \
                      [--steps N] [--lr F] [--log-every N] [--loop-bptt N] [--ram-budget-mb 100|300] \
-                     [--batch N] [--seq-len N]"
+                     [--batch N] [--seq-len N] [--save-ckpt <path.mchk>] [--resume <path.mchk>] \
+                     [--ckpt-every N] [--init-mei <path.mei>]"
                 );
                 std::process::exit(0);
             }
@@ -266,6 +300,19 @@ fn main() -> Result<(), String> {
     let dev_info = ctx.info()?;
     let mut trainer = LoopedT2Trainer::new(&ctx, &vulkan_root, cfg, 42)?;
 
+    let mut start_step = 0usize;
+    if let Some(ref ckpt_path) = cli.resume {
+        start_step = trainer.load_checkpoint(ckpt_path)?;
+        println!(
+            "[ckpt] resumed from {} at step {}",
+            ckpt_path.display(),
+            start_step
+        );
+    } else if let Some(ref mei_path) = cli.init_mei {
+        trainer.load_mei_weights(mei_path)?;
+        println!("[init-mei] warm-started weights from {}", mei_path.display());
+    }
+
     println!("=== mei-train: Native Rust + little-vk Single-VkCmd Looped t2 QAT Trainer ===");
     println!("Arch:       {} (blt_chat={}, loop_bptt={}, ram_budget={} MiB)", cli.arch, cli.blt_chat, cfg.loop_bptt, cli.ram_budget_mb);
     println!("GPU:        {}", dev_info.name);
@@ -298,7 +345,8 @@ fn main() -> Result<(), String> {
     let init_loss: f64;
     let final_loss: f64;
     let train_secs: f64;
-    let total_patches_processed = total_steps * m;
+    let steps_to_run = total_steps.saturating_sub(start_step);
+    let total_patches_processed = steps_to_run * m;
 
     if cli.blt_chat {
         let jsonl_path = cli
@@ -410,7 +458,7 @@ fn main() -> Result<(), String> {
         let train_t0 = Instant::now();
         let mut val_eval_secs = 0.0f64;
 
-        for step in 1..=total_steps {
+        for step in (start_step + 1)..=total_steps {
             let lr = cosine_lr_with_warmup(step, total_steps, base_lr, min_lr, warmup_steps);
             let bi = (step - 1) % n_train_batches;
             train_shard.read_batch(
@@ -431,7 +479,7 @@ fn main() -> Result<(), String> {
             let metrics = trainer.train_step_gpu(&batch, lr, read_loss)?;
             if read_loss {
                 let elapsed = (train_t0.elapsed().as_secs_f64() - val_eval_secs).max(1e-6);
-                let tok_s = (step * m) as f64 / elapsed;
+                let tok_s = ((step - start_step) * m) as f64 / elapsed;
                 let rss = self_rss();
                 if let Some(ref mut vs) = val_shard {
                     let vt0 = Instant::now();
@@ -457,6 +505,17 @@ fn main() -> Result<(), String> {
                     );
                 }
             }
+            if cli.ckpt_every > 0 && step % cli.ckpt_every == 0 {
+                if let Some(ref ckpt_path) = cli.save_ckpt {
+                    let bytes = trainer.save_checkpoint(ckpt_path, step)?;
+                    println!(
+                        "[ckpt] saved {} ({:.2} MiB) at step {}",
+                        ckpt_path.display(),
+                        bytes as f64 / (1024.0 * 1024.0),
+                        step
+                    );
+                }
+            }
         }
         train_secs = (train_t0.elapsed().as_secs_f64() - val_eval_secs).max(1e-6);
         let (lf, _, _) = trainer.evaluate_source(&mut train_shard, 2)?;
@@ -469,6 +528,17 @@ fn main() -> Result<(), String> {
 
     let patch_tok_s = total_patches_processed as f64 / train_secs.max(1e-6);
     let eff_byte_tok_s = patch_tok_s * avg_bytes_per_patch;
+
+    // Save final checkpoint if requested
+    if let Some(ref ckpt_path) = cli.save_ckpt {
+        let bytes = trainer.save_checkpoint(ckpt_path, total_steps)?;
+        println!(
+            "[ckpt] saved final {} ({:.2} MiB) at step {}",
+            ckpt_path.display(),
+            bytes as f64 / (1024.0 * 1024.0),
+            total_steps
+        );
+    }
 
     // Stream trained weights into MEI1 cartridge on disk
     let mei_bytes = trainer.export_mei_cartridge_to_file(&trie, &out_path)?;

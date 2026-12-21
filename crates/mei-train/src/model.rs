@@ -10,7 +10,7 @@
 //! - Per-layer activation checkpointing + streaming `MEI1` export (Host Peak RSS `<= 100 MB`).
 
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Cursor, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use little_vk::host::{VkBuf, VkCmd, VkCtx};
@@ -330,6 +330,124 @@ fn read_into_offset(
 fn read_into(ctx: &VkCtx, buf: &VkBuf<'_>, dst: &mut [f32]) -> Result<(), String> {
     read_into_offset(ctx, buf, 0, dst)
 }
+
+fn read_bytes_offset(
+    ctx: &VkCtx,
+    buf: &VkBuf<'_>,
+    byte_offset: u64,
+    dst: &mut [u8],
+) -> Result<(), String> {
+    let rc = unsafe {
+        little_vk::ffi::vkh_buf_read(
+            ctx.raw(),
+            buf.raw(),
+            byte_offset,
+            dst.as_mut_ptr() as *mut std::ffi::c_void,
+            dst.len() as u64,
+        )
+    };
+    if rc != 0 {
+        return Err(little_vk::host::last_error());
+    }
+    Ok(())
+}
+
+fn write_bytes_offset(
+    ctx: &VkCtx,
+    buf: &VkBuf<'_>,
+    byte_offset: u64,
+    src: &[u8],
+) -> Result<(), String> {
+    let rc = unsafe {
+        little_vk::ffi::vkh_buf_write(
+            ctx.raw(),
+            buf.raw(),
+            byte_offset,
+            src.as_ptr() as *const std::ffi::c_void,
+            src.len() as u64,
+        )
+    };
+    if rc != 0 {
+        return Err(little_vk::host::last_error());
+    }
+    Ok(())
+}
+
+fn write_f32_offset(
+    ctx: &VkCtx,
+    buf: &VkBuf<'_>,
+    byte_offset: u64,
+    src: &[f32],
+) -> Result<(), String> {
+    let bytes = std::mem::size_of_val(src) as u64;
+    let rc = unsafe {
+        little_vk::ffi::vkh_buf_write(
+            ctx.raw(),
+            buf.raw(),
+            byte_offset,
+            src.as_ptr() as *const std::ffi::c_void,
+            bytes,
+        )
+    };
+    if rc != 0 {
+        return Err(little_vk::host::last_error());
+    }
+    Ok(())
+}
+
+fn stream_gpu_to_writer<W: Write>(
+    ctx: &VkCtx,
+    buf: &VkBuf<'_>,
+    total_bytes: u64,
+    staging: &mut [u8],
+    w: &mut W,
+) -> Result<u64, String> {
+    let mut off = 0u64;
+    while off < total_bytes {
+        let take = ((total_bytes - off) as usize).min(staging.len());
+        read_bytes_offset(ctx, buf, off, &mut staging[..take])?;
+        w.write_all(&staging[..take])
+            .map_err(|e| format!("checkpoint write: {e}"))?;
+        off += take as u64;
+    }
+    Ok(total_bytes)
+}
+
+fn stream_reader_to_gpu<R: Read>(
+    ctx: &VkCtx,
+    buf: &VkBuf<'_>,
+    total_bytes: u64,
+    staging: &mut [u8],
+    r: &mut R,
+) -> Result<(), String> {
+    let mut off = 0u64;
+    while off < total_bytes {
+        let take = ((total_bytes - off) as usize).min(staging.len());
+        r.read_exact(&mut staging[..take])
+            .map_err(|e| format!("checkpoint read: {e}"))?;
+        write_bytes_offset(ctx, buf, off, &staging[..take])?;
+        off += take as u64;
+    }
+    Ok(())
+}
+
+fn zero_gpu_buf(
+    ctx: &VkCtx,
+    buf: &VkBuf<'_>,
+    total_bytes: u64,
+    zeros: &[u8],
+) -> Result<(), String> {
+    let mut off = 0u64;
+    while off < total_bytes {
+        let take = ((total_bytes - off) as usize).min(zeros.len());
+        write_bytes_offset(ctx, buf, off, &zeros[..take])?;
+        off += take as u64;
+    }
+    Ok(())
+}
+
+const CKPT_MAGIC: [u8; 8] = *b"MCHK1\0\0\0";
+const CKPT_STAGING_BYTES: usize = 1024 * 1024; // 1 MiB host staging buffer
 
 #[inline]
 const fn align_up(n: usize, align: usize) -> usize {
@@ -1653,6 +1771,383 @@ impl<'a> LoopedT2Trainer<'a> {
         }
         Ok(cur_offset as u64)
     }
+
+    /// Streams FP32 master weights + Lion 8-bit `mq`/`msc` optimizer states + `step` counter
+    /// directly from `little-vk` GPU buffers to disk in `<= 1 MiB` chunks (`MCHK1` format).
+    /// Writes to `<path>.tmp` and atomically renames to `path`.
+    pub fn save_checkpoint(&self, path: &Path, step: usize) -> Result<u64, String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
+            }
+        }
+        let tmp_path = path.with_extension("mchk.tmp");
+        let file =
+            File::create(&tmp_path).map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+        let mut w = BufWriter::with_capacity(64 * 1024, file);
+
+        // 48-byte MCHK1 header
+        let mut hdr = [0u8; 48];
+        hdr[0..8].copy_from_slice(&CKPT_MAGIC);
+        hdr[8..16].copy_from_slice(&(step as u64).to_le_bytes());
+        hdr[16..20].copy_from_slice(&(self.cfg.vocab_size as u32).to_le_bytes());
+        hdr[20..24].copy_from_slice(&(self.cfg.d_model as u32).to_le_bytes());
+        hdr[24..28].copy_from_slice(&(self.cfg.d_ff as u32).to_le_bytes());
+        hdr[28..32].copy_from_slice(&(self.cfg.n_heads as u32).to_le_bytes());
+        hdr[32..36].copy_from_slice(&(self.cfg.n_kv_heads as u32).to_le_bytes());
+        hdr[36..40].copy_from_slice(&(self.cfg.n_prelude as u32).to_le_bytes());
+        hdr[40..44].copy_from_slice(&(self.cfg.n_core as u32).to_le_bytes());
+        hdr[44..48].copy_from_slice(&(self.cfg.n_coda as u32).to_le_bytes());
+        w.write_all(&hdr)
+            .map_err(|e| format!("write MCHK1 header: {e}"))?;
+
+        let mut total_bytes = hdr.len() as u64;
+        let mut staging = vec![0u8; CKPT_STAGING_BYTES];
+
+        let mut save_param = |p: &SlimParam<'_>| -> Result<(), String> {
+            let w_bytes = p.len as u64 * 4;
+            let n_blocks = ceil_div(p.len, 128) as u64;
+            let mq_bytes = n_blocks * 128;
+            let msc_bytes = n_blocks * 4;
+            total_bytes += stream_gpu_to_writer(self.ctx, &p.w, w_bytes, &mut staging, &mut w)?;
+            total_bytes += stream_gpu_to_writer(self.ctx, &p.mq, mq_bytes, &mut staging, &mut w)?;
+            total_bytes += stream_gpu_to_writer(self.ctx, &p.msc, msc_bytes, &mut staging, &mut w)?;
+            Ok(())
+        };
+
+        save_param(&self.embed)?;
+        for layer in &self.layers {
+            save_param(&layer.wqkv)?;
+            save_param(&layer.wo)?;
+            save_param(&layer.w1)?;
+            save_param(&layer.w2)?;
+        }
+
+        w.flush().map_err(|e| format!("flush MCHK1: {e}"))?;
+        drop(w);
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+        fs::rename(&tmp_path, path)
+            .map_err(|e| format!("rename {} -> {}: {e}", tmp_path.display(), path.display()))?;
+        Ok(total_bytes)
+    }
+
+    /// Streams FP32 master weights + Lion 8-bit `mq`/`msc` optimizer states from an `MCHK1`
+    /// checkpoint directly into `little-vk` GPU buffers in `<= 1 MiB` chunks.
+    /// Returns the saved `step` counter.
+    pub fn load_checkpoint(&mut self, path: &Path) -> Result<usize, String> {
+        let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let mut r = BufReader::with_capacity(64 * 1024, file);
+
+        let mut hdr = [0u8; 48];
+        r.read_exact(&mut hdr)
+            .map_err(|e| format!("read MCHK1 header: {e}"))?;
+        if hdr[0..8] != CKPT_MAGIC {
+            return Err(format!("{}: invalid MCHK1 magic", path.display()));
+        }
+        let step = u64::from_le_bytes(hdr[8..16].try_into().unwrap()) as usize;
+        let read_u32 = |o: usize| u32::from_le_bytes(hdr[o..o + 4].try_into().unwrap()) as usize;
+        let (v, d, f, h, kvh, np, nc, nd) = (
+            read_u32(16),
+            read_u32(20),
+            read_u32(24),
+            read_u32(28),
+            read_u32(32),
+            read_u32(36),
+            read_u32(40),
+            read_u32(44),
+        );
+        if (v, d, f, h, kvh, np, nc, nd)
+            != (
+                self.cfg.vocab_size,
+                self.cfg.d_model,
+                self.cfg.d_ff,
+                self.cfg.n_heads,
+                self.cfg.n_kv_heads,
+                self.cfg.n_prelude,
+                self.cfg.n_core,
+                self.cfg.n_coda,
+            )
+        {
+            return Err(format!(
+                "MCHK1 arch mismatch: ckpt=(V={v},D={d},F={f},H={h},KV={kvh},{np}+{nc}+{nd}) vs trainer=(V={},D={},F={},H={},KV={},{}+{}+{})",
+                self.cfg.vocab_size,
+                self.cfg.d_model,
+                self.cfg.d_ff,
+                self.cfg.n_heads,
+                self.cfg.n_kv_heads,
+                self.cfg.n_prelude,
+                self.cfg.n_core,
+                self.cfg.n_coda
+            ));
+        }
+
+        let mut staging = vec![0u8; CKPT_STAGING_BYTES];
+        let mut load_param = |p: &SlimParam<'_>| -> Result<(), String> {
+            let w_bytes = p.len as u64 * 4;
+            let n_blocks = ceil_div(p.len, 128) as u64;
+            let mq_bytes = n_blocks * 128;
+            let msc_bytes = n_blocks * 4;
+            stream_reader_to_gpu(self.ctx, &p.w, w_bytes, &mut staging, &mut r)?;
+            stream_reader_to_gpu(self.ctx, &p.mq, mq_bytes, &mut staging, &mut r)?;
+            stream_reader_to_gpu(self.ctx, &p.msc, msc_bytes, &mut staging, &mut r)?;
+            Ok(())
+        };
+
+        load_param(&self.embed)?;
+        for layer in &self.layers {
+            load_param(&layer.wqkv)?;
+            load_param(&layer.wo)?;
+            load_param(&layer.w1)?;
+            load_param(&layer.w2)?;
+        }
+
+        Ok(step)
+    }
+
+    /// Warm-starts FP32 master weights directly from an existing `MEI1` cartridge by streaming
+    /// and unpacking its `TiedQ8Embed` (`q8`) and `PreludeT2`/`CoreT2`/`CodaT2` (`t2`) weights
+    /// into GPU master buffers in small chunks (`<= 1 MiB` host staging). Resets Lion states to 0.
+    pub fn load_mei_weights(&mut self, path: &Path) -> Result<(), String> {
+        let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let mut hdr_buf = [0u8; HEADER_SIZE];
+        file.read_exact(&mut hdr_buf)
+            .map_err(|e| format!("read MEI1 header: {e}"))?;
+        let header = MeiHeader::from_bytes(&hdr_buf)
+            .map_err(|e| format!("parse MEI1 header {}: {e}", path.display()))?;
+        let mc = &header.config;
+        if (
+            mc.vocab_size as usize,
+            mc.d_model as usize,
+            mc.d_ff as usize,
+            mc.n_heads as usize,
+            mc.n_kv_heads as usize,
+            mc.n_prelude as usize,
+            mc.n_core as usize,
+            mc.n_coda as usize,
+        ) != (
+            self.cfg.vocab_size,
+            self.cfg.d_model,
+            self.cfg.d_ff,
+            self.cfg.n_heads,
+            self.cfg.n_kv_heads,
+            self.cfg.n_prelude,
+            self.cfg.n_core,
+            self.cfg.n_coda,
+        ) {
+            return Err(format!(
+                "MEI1 arch mismatch: file=(V={},D={},F={},H={},KV={},{}+{}+{}) vs trainer=(V={},D={},F={},H={},KV={},{}+{}+{})",
+                mc.vocab_size,
+                mc.d_model,
+                mc.d_ff,
+                mc.n_heads,
+                mc.n_kv_heads,
+                mc.n_prelude,
+                mc.n_core,
+                mc.n_coda,
+                self.cfg.vocab_size,
+                self.cfg.d_model,
+                self.cfg.d_ff,
+                self.cfg.n_heads,
+                self.cfg.n_kv_heads,
+                self.cfg.n_prelude,
+                self.cfg.n_core,
+                self.cfg.n_coda
+            ));
+        }
+
+        let mut entries = Vec::with_capacity(header.section_count as usize);
+        let mut sec_buf = [0u8; SECTION_ENTRY_SIZE];
+        for _ in 0..header.section_count {
+            file.read_exact(&mut sec_buf)
+                .map_err(|e| format!("read MEI1 section entry: {e}"))?;
+            entries.push(SectionEntry::from_bytes(&sec_buf));
+        }
+
+        let find_sec = |id: SectionId| -> Result<&SectionEntry, String> {
+            entries
+                .iter()
+                .find(|e| e.section_id == id as u32)
+                .ok_or_else(|| format!("MEI1 missing section {id:?}"))
+        };
+
+        let v = self.cfg.vocab_size;
+        let d = self.cfg.d_model;
+        let f = self.cfg.d_ff;
+        let kv_dim = self.cfg.kv_dim();
+        let max_k = d.max(f);
+        let mut f32_buf = vec![0.0f32; 16 * max_k];
+
+        // 1. Stream TiedQ8Embed -> self.embed.w
+        {
+            let sec = find_sec(SectionId::TiedQ8Embed)?;
+            let kp = align_up(d, Q8_BLOCK);
+            let nb = kp / Q8_BLOCK;
+            let q_aligned = align_up(v * kp, 16) as u64;
+            let chunk_rows = (f32_buf.len() / d).max(1);
+            let mut q_chunk = vec![0u8; chunk_rows * kp];
+            let mut s_chunk = vec![0u8; chunk_rows * nb * 2];
+            let mut r0 = 0usize;
+            while r0 < v {
+                let rows = (v - r0).min(chunk_rows);
+                file.seek(SeekFrom::Start(sec.offset + (r0 * kp) as u64))
+                    .map_err(|e| format!("seek q8: {e}"))?;
+                file.read_exact(&mut q_chunk[..rows * kp])
+                    .map_err(|e| format!("read q8: {e}"))?;
+                file.seek(SeekFrom::Start(
+                    sec.offset + q_aligned + (r0 * nb * 2) as u64,
+                ))
+                .map_err(|e| format!("seek q8 scales: {e}"))?;
+                file.read_exact(&mut s_chunk[..rows * nb * 2])
+                    .map_err(|e| format!("read q8 scales: {e}"))?;
+
+                for r in 0..rows {
+                    for blk in 0..nb {
+                        let s_off = (r * nb + blk) * 2;
+                        let sc = f16_to_f32(u16::from_le_bytes([
+                            s_chunk[s_off],
+                            s_chunk[s_off + 1],
+                        ]));
+                        for j in 0..Q8_BLOCK {
+                            let col = blk * Q8_BLOCK + j;
+                            if col < d {
+                                let qi = q_chunk[r * kp + col] as i8;
+                                f32_buf[r * d + col] = qi as f32 * sc;
+                            }
+                        }
+                    }
+                }
+                write_f32_offset(
+                    self.ctx,
+                    &self.embed.w,
+                    (r0 * d * 4) as u64,
+                    &f32_buf[..rows * d],
+                )?;
+                r0 += rows;
+            }
+        }
+
+        // 2. Stream PreludeT2, CoreT2, CodaT2 -> layer master weights
+        let load_t2_matrix = |file: &mut File,
+                                  base_off: u64,
+                                  buf: &VkBuf<'_>,
+                                  dst_row_off: usize,
+                                  n: usize,
+                                  k: usize,
+                                  f32_buf: &mut [f32]|
+         -> Result<u64, String> {
+            let kp = align_up(k, T2_BLOCK);
+            let nb = kp / T2_BLOCK;
+            let p_len = n * nb * 32;
+            let p_aligned = align_up(p_len, 16);
+            let s_len = n * nb * 2;
+            let s_aligned = align_up(s_len, 16);
+
+            let chunk_rows = (f32_buf.len() / k).max(1);
+            let mut p_chunk = vec![0u8; chunk_rows * nb * 32];
+            let mut s_chunk = vec![0u8; chunk_rows * nb * 2];
+
+            let mut r0 = 0usize;
+            while r0 < n {
+                let rows = (n - r0).min(chunk_rows);
+                file.seek(SeekFrom::Start(base_off + (r0 * nb * 32) as u64))
+                    .map_err(|e| format!("seek t2: {e}"))?;
+                file.read_exact(&mut p_chunk[..rows * nb * 32])
+                    .map_err(|e| format!("read t2: {e}"))?;
+                file.seek(SeekFrom::Start(
+                    base_off + p_aligned as u64 + (r0 * nb * 2) as u64,
+                ))
+                .map_err(|e| format!("seek t2 scales: {e}"))?;
+                file.read_exact(&mut s_chunk[..rows * nb * 2])
+                    .map_err(|e| format!("read t2 scales: {e}"))?;
+
+                for r in 0..rows {
+                    for blk in 0..nb {
+                        let s_off = (r * nb + blk) * 2;
+                        let scale = f16_to_f32(u16::from_le_bytes([
+                            s_chunk[s_off],
+                            s_chunk[s_off + 1],
+                        ]));
+                        let p_off = (r * nb + blk) * 32;
+                        for j in 0..32 {
+                            let byte = p_chunk[p_off + j];
+                            for s in 0..4 {
+                                let col = blk * T2_BLOCK + j + 32 * s;
+                                if col < k {
+                                    let code = ((byte >> (2 * s)) & 3) as i32 - 1;
+                                    f32_buf[r * k + col] = code as f32 * scale;
+                                }
+                            }
+                        }
+                    }
+                }
+                write_f32_offset(
+                    self.ctx,
+                    buf,
+                    ((dst_row_off + r0) * k * 4) as u64,
+                    &f32_buf[..rows * k],
+                )?;
+                r0 += rows;
+            }
+            Ok((p_aligned + s_aligned) as u64)
+        };
+
+        let total_layers = self.cfg.total_layers();
+        let ranges = [
+            (SectionId::PreludeT2, 0..self.cfg.n_prelude),
+            (
+                SectionId::CoreT2,
+                self.cfg.n_prelude..self.cfg.n_prelude + self.cfg.n_core,
+            ),
+            (
+                SectionId::CodaT2,
+                self.cfg.n_prelude + self.cfg.n_core..total_layers,
+            ),
+        ];
+
+        for (sec_id, range) in ranges {
+            let sec_off = find_sec(sec_id)?.offset;
+            let mut cursor = sec_off;
+            for li in range {
+                let layer = &self.layers[li];
+                cursor += load_t2_matrix(&mut file, cursor, &layer.wqkv.w, 0, d, d, &mut f32_buf)?;
+                cursor +=
+                    load_t2_matrix(&mut file, cursor, &layer.wqkv.w, d, kv_dim, d, &mut f32_buf)?;
+                cursor += load_t2_matrix(
+                    &mut file,
+                    cursor,
+                    &layer.wqkv.w,
+                    d + kv_dim,
+                    kv_dim,
+                    d,
+                    &mut f32_buf,
+                )?;
+                cursor += load_t2_matrix(&mut file, cursor, &layer.wo.w, 0, d, d, &mut f32_buf)?;
+                cursor += load_t2_matrix(&mut file, cursor, &layer.w1.w, 0, f, d, &mut f32_buf)?;
+                cursor += load_t2_matrix(&mut file, cursor, &layer.w1.w, f, f, d, &mut f32_buf)?;
+                cursor += load_t2_matrix(&mut file, cursor, &layer.w2.w, 0, d, f, &mut f32_buf)?;
+            }
+        }
+
+        // 3. Zero Lion optimizer states so warm-start begins with fresh momentum
+        let zeros = vec![0u8; 256 * 1024];
+        let zero_param = |p: &SlimParam<'_>| -> Result<(), String> {
+            let n_blocks = ceil_div(p.len, 128) as u64;
+            zero_gpu_buf(self.ctx, &p.mq, n_blocks * 128, &zeros)?;
+            zero_gpu_buf(self.ctx, &p.msc, n_blocks * 4, &zeros)?;
+            Ok(())
+        };
+        zero_param(&self.embed)?;
+        for layer in &self.layers {
+            zero_param(&layer.wqkv)?;
+            zero_param(&layer.wo)?;
+            zero_param(&layer.w1)?;
+            zero_param(&layer.w2)?;
+        }
+
+        Ok(())
+    }
 }
 
 /// Loads a `MEI1` cartridge exported by [`LoopedT2Trainer`] and runs greedy autoregressive
@@ -1935,5 +2430,87 @@ mod tests {
         let gen_toks = roundtrip_generate_from_mei(&blob, &shard.tokens[..16], 8)
             .expect("roundtrip generate");
         assert!(!gen_toks.is_empty());
+    }
+
+    #[test]
+    fn checkpoint_save_resume_and_init_mei_roundtrip() {
+        let ctx = VkCtx::new(0, 0, true).expect("Vulkan context");
+        let cfg = TrainConfig::micro();
+        let trie = CompactTrie::p0_default();
+        let mut gen = DatasetGenerator::new(&trie, 456);
+        let samples = gen.gen_mixed_batch(64);
+        let shard = PackedShard::pack(&samples, cfg.seq_len);
+        let m = cfg.m();
+
+        let tmp_dir = std::env::temp_dir().join("mei_train_ckpt_test");
+        let _ = fs::create_dir_all(&tmp_dir);
+        let ckpt_path = tmp_dir.join("test_micro.mchk");
+        let mei_path = tmp_dir.join("test_micro.mei");
+
+        // 1. Train trainer A for 5 steps, save checkpoint at step 5
+        let mut trainer_a =
+            LoopedT2Trainer::new(&ctx, &vulkan_root(), cfg, 42).expect("init trainer A");
+        let (init_loss, _, _) = trainer_a.evaluate_shard(&shard, 1).expect("init eval");
+        for _ in 0..5 {
+            trainer_a
+                .train_step(&shard.tokens[..m], &shard.masks[..m], 1.5e-3, 1.0)
+                .expect("train A step");
+        }
+        let ckpt_bytes = trainer_a
+            .save_checkpoint(&ckpt_path, 5)
+            .expect("save MCHK1");
+        assert!(ckpt_bytes > 48);
+
+        // Continue trainer A for 3 more steps
+        let mut loss_a = 0.0;
+        for _ in 0..3 {
+            let met = trainer_a
+                .train_step(&shard.tokens[..m], &shard.masks[..m], 1.5e-3, 1.0)
+                .expect("train A cont");
+            loss_a = met.loss;
+        }
+        let (eval_a, _, _) = trainer_a.evaluate_shard(&shard, 1).expect("eval A");
+
+        // 2. Resume trainer B from step 5 checkpoint and run the exact same 3 steps
+        let mut trainer_b =
+            LoopedT2Trainer::new(&ctx, &vulkan_root(), cfg, 999).expect("init trainer B");
+        let resumed_step = trainer_b
+            .load_checkpoint(&ckpt_path)
+            .expect("load MCHK1");
+        assert_eq!(resumed_step, 5);
+        let mut loss_b = 0.0;
+        for _ in 0..3 {
+            let met = trainer_b
+                .train_step(&shard.tokens[..m], &shard.masks[..m], 1.5e-3, 1.0)
+                .expect("train B cont");
+            loss_b = met.loss;
+        }
+        let (eval_b, _, _) = trainer_b.evaluate_shard(&shard, 1).expect("eval B");
+        assert!(
+            (loss_a - loss_b).abs() < 1e-4,
+            "resume step loss mismatch: a={loss_a:.6} vs b={loss_b:.6}"
+        );
+        assert!(
+            (eval_a - eval_b).abs() < 1e-4,
+            "resume eval loss mismatch: a={eval_a:.6} vs b={eval_b:.6}"
+        );
+
+        // 3. Export MEI1 from trainer A and warm-start trainer C via load_mei_weights
+        trainer_a
+            .export_mei_cartridge_to_file(&trie, &mei_path)
+            .expect("export MEI1");
+        let mut trainer_c =
+            LoopedT2Trainer::new(&ctx, &vulkan_root(), cfg, 777).expect("init trainer C");
+        trainer_c
+            .load_mei_weights(&mei_path)
+            .expect("load_mei_weights");
+        let (eval_c, _, _) = trainer_c.evaluate_shard(&shard, 1).expect("eval C");
+        assert!(
+            eval_c < init_loss - 0.5,
+            "expected --init-mei warm-start loss ({eval_c:.4}) to be much lower than random init ({init_loss:.4})"
+        );
+
+        let _ = fs::remove_file(&ckpt_path);
+        let _ = fs::remove_file(&mei_path);
     }
 }

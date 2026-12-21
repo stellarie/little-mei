@@ -1,19 +1,18 @@
-//! Public chat/dialogue dataset loader & `CompactTrie` (`V=2,048`) `MEIS` shard builder.
+//! Public chat/dialogue dataset loader & `CompactTrie` (`V=2,048`) streaming `MEIS` shard builder.
 //!
-//! Zero external dependencies: parses:
+//! Zero external dependencies and O(1) Host RAM: streams directly from disk into
+//! `public_chat_train.meis` and `public_chat_val.meis` (95/5 split) for:
 //! - `databricks-dolly-15k.jsonl` (`instruction`, `context`, `response`)
 //! - `alpaca_data_cleaned.json` (`instruction`, `input`, `output`)
+//! - `WizardLM_evol_instruct_V2_143k.json` (ShareGPT `conversations` array)
+//! - `openassistant_best_replies_train.jsonl` (`### Human: ... ### Assistant: ...`)
+//! - `TinyStoriesV2-GPT4-valid.txt` (`<|endoftext|>`-delimited stories)
 //! - `bonsai_chat_distill.jsonl` (multi-turn `messages` array)
 //! - Programmatic multi-turn recall/routing samples from `mei_core::DatasetGenerator`
-//!
-//! Encodes every conversation with `CompactTrie::p0_default()` into
-//! `<|user|>...<|end|><|assistant|>...<|end|>` with strict assistant-only loss masking,
-//! splits 95/5 into `public_chat_train.meis` and `public_chat_val.meis`, and writes them
-//! directly to disk so training streams with O(batch) Host RSS.
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::Path;
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 use mei_core::dataset::{DatasetGenerator, XorShift64};
 use mei_core::trie::{CompactTrie, TOK_ASSISTANT, TOK_END, TOK_PAD, TOK_USER};
@@ -27,6 +26,169 @@ pub struct PublicChatStats {
     pub val_seqs: usize,
     pub total_tokens: usize,
     pub assistant_tokens: usize,
+}
+
+/// Streaming `MEIS` shard writer with O(1) Host RAM.
+/// Writes tokens directly to `out_path` and masks to `<out_path>.masks.tmp`, then
+/// concatenates masks onto `out_path` and patches the `num_seqs` header on `finish()`.
+struct StreamingMeisWriter {
+    out_path: PathBuf,
+    masks_tmp_path: PathBuf,
+    tok_w: BufWriter<File>,
+    mask_w: BufWriter<File>,
+    seq_len: usize,
+    total_tokens: usize,
+    assistant_tokens: usize,
+}
+
+impl StreamingMeisWriter {
+    fn create(out_path: &Path, seq_len: usize) -> Result<Self, String> {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+            }
+        }
+        let masks_tmp_path = out_path.with_extension("meis.masks.tmp");
+        let tok_f = File::create(out_path)
+            .map_err(|e| format!("create {}: {e}", out_path.display()))?;
+        let mask_f = File::create(&masks_tmp_path)
+            .map_err(|e| format!("create {}: {e}", masks_tmp_path.display()))?;
+
+        let mut tok_w = BufWriter::with_capacity(64 * 1024, tok_f);
+        // 16-byte MEIS header (num_seqs patched at finish)
+        tok_w.write_all(&SHARD_MAGIC).map_err(|e| e.to_string())?;
+        tok_w
+            .write_all(&(seq_len as u32).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        tok_w
+            .write_all(&0u32.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        tok_w
+            .write_all(&0u32.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+
+        Ok(Self {
+            out_path: out_path.to_path_buf(),
+            masks_tmp_path,
+            tok_w,
+            mask_w: BufWriter::with_capacity(64 * 1024, mask_f),
+            seq_len,
+            total_tokens: 0,
+            assistant_tokens: 0,
+        })
+    }
+
+    fn push(&mut self, toks: &[u16], masks: &[u8]) -> Result<(), String> {
+        if toks.is_empty() {
+            return Ok(());
+        }
+        self.total_tokens += toks.len();
+        self.assistant_tokens += masks.iter().filter(|&&m| m != 0).count();
+        for &t in toks {
+            self.tok_w
+                .write_all(&t.to_le_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        self.mask_w.write_all(masks).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(usize, usize, usize), String> {
+        if self.total_tokens == 0 {
+            let _ = fs::remove_file(&self.masks_tmp_path);
+            return Err(format!("no tokens to write for {}", self.out_path.display()));
+        }
+        let mut padded_tokens = self.total_tokens;
+        let rem = padded_tokens % self.seq_len;
+        if rem != 0 {
+            let pad = self.seq_len - rem;
+            for _ in 0..pad {
+                self.tok_w
+                    .write_all(&TOK_PAD.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+            }
+            let zeros = vec![0u8; pad];
+            self.mask_w.write_all(&zeros).map_err(|e| e.to_string())?;
+            padded_tokens += pad;
+        }
+        let num_seqs = padded_tokens / self.seq_len;
+
+        self.mask_w.flush().map_err(|e| e.to_string())?;
+        drop(self.mask_w);
+
+        // Append masks file to tokens file in 64 KiB chunks
+        let mut mf = File::open(&self.masks_tmp_path)
+            .map_err(|e| format!("open {}: {e}", self.masks_tmp_path.display()))?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = mf.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            self.tok_w
+                .write_all(&buf[..n])
+                .map_err(|e| e.to_string())?;
+        }
+        drop(mf);
+        let _ = fs::remove_file(&self.masks_tmp_path);
+
+        self.tok_w.flush().map_err(|e| e.to_string())?;
+        let mut f = self
+            .tok_w
+            .into_inner()
+            .map_err(|e| format!("flush inner: {e}"))?;
+        f.seek(SeekFrom::Start(8)).map_err(|e| e.to_string())?;
+        f.write_all(&(num_seqs as u32).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        f.flush().map_err(|e| e.to_string())?;
+
+        Ok((num_seqs, self.total_tokens, self.assistant_tokens))
+    }
+}
+
+struct SplitPacker {
+    train: StreamingMeisWriter,
+    val: StreamingMeisWriter,
+    rng: XorShift64,
+    num_conversations: usize,
+}
+
+impl SplitPacker {
+    fn new(train_out: &Path, val_out: &Path, seq_len: usize) -> Result<Self, String> {
+        Ok(Self {
+            train: StreamingMeisWriter::create(train_out, seq_len)?,
+            val: StreamingMeisWriter::create(val_out, seq_len)?,
+            rng: XorShift64::new(2026_1221),
+            num_conversations: 0,
+        })
+    }
+
+    fn push(&mut self, toks: &[u16], masks: &[u8]) -> Result<(), String> {
+        if toks.is_empty() {
+            return Ok(());
+        }
+        self.num_conversations += 1;
+        // Deterministic 95/5 split
+        if (self.rng.next_u64() % 20) == 0 {
+            self.val.push(toks, masks)
+        } else {
+            self.train.push(toks, masks)
+        }
+    }
+
+    fn finish(self) -> Result<PublicChatStats, String> {
+        let num_conversations = self.num_conversations;
+        let (train_seqs, train_toks, train_asst) = self.train.finish()?;
+        let (val_seqs, val_toks, val_asst) = self.val.finish()?;
+        Ok(PublicChatStats {
+            num_conversations,
+            train_seqs,
+            val_seqs,
+            total_tokens: train_toks + val_toks,
+            assistant_tokens: train_asst + val_asst,
+        })
+    }
 }
 
 /// Encodes a list of `(user, assistant)` turns with `CompactTrie::p0_default()` into
@@ -249,8 +411,12 @@ fn parse_flat_json_object(bytes: &[u8], pos: &mut usize) -> Option<Vec<(String, 
     }
 }
 
-/// Parses `databricks-dolly-15k.jsonl` into encoded `(tokens, masks)` conversations.
-fn load_dolly_jsonl(path: &Path, trie: &CompactTrie, out: &mut Vec<(Vec<u16>, Vec<u8>)>) -> Result<usize, String> {
+/// Parses `databricks-dolly-15k.jsonl` into the streaming packer.
+fn stream_dolly_jsonl(
+    path: &Path,
+    trie: &CompactTrie,
+    packer: &mut SplitPacker,
+) -> Result<usize, String> {
     let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let reader = BufReader::new(f);
     let mut count = 0usize;
@@ -281,9 +447,9 @@ fn load_dolly_jsonl(path: &Path, trie: &CompactTrie, out: &mut Vec<(Vec<u16>, Ve
             } else {
                 format!("{}\n\n{}", instruction.trim(), context.trim())
             };
-            let encoded = encode_turns(trie, &[(user, response)]);
-            if !encoded.0.is_empty() {
-                out.push(encoded);
+            let (toks, masks) = encode_turns(trie, &[(user, response)]);
+            if !toks.is_empty() {
+                packer.push(&toks, &masks)?;
                 count += 1;
             }
         }
@@ -292,8 +458,12 @@ fn load_dolly_jsonl(path: &Path, trie: &CompactTrie, out: &mut Vec<(Vec<u16>, Ve
 }
 
 /// Parses `alpaca_data_cleaned.json` (JSON array of `{instruction, input, output}`)
-/// into encoded `(tokens, masks)` conversations.
-fn load_alpaca_json(path: &Path, trie: &CompactTrie, out: &mut Vec<(Vec<u16>, Vec<u8>)>) -> Result<usize, String> {
+/// into the streaming packer.
+fn stream_alpaca_json(
+    path: &Path,
+    trie: &CompactTrie,
+    packer: &mut SplitPacker,
+) -> Result<usize, String> {
     let raw = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut pos = 0usize;
     skip_ws(&raw, &mut pos);
@@ -331,9 +501,9 @@ fn load_alpaca_json(path: &Path, trie: &CompactTrie, out: &mut Vec<(Vec<u16>, Ve
             } else {
                 format!("{}\n\n{}", instruction.trim(), input.trim())
             };
-            let encoded = encode_turns(trie, &[(user, output)]);
-            if !encoded.0.is_empty() {
-                out.push(encoded);
+            let (toks, masks) = encode_turns(trie, &[(user, output)]);
+            if !toks.is_empty() {
+                packer.push(&toks, &masks)?;
                 count += 1;
             }
         } else {
@@ -343,12 +513,187 @@ fn load_alpaca_json(path: &Path, trie: &CompactTrie, out: &mut Vec<(Vec<u16>, Ve
     Ok(count)
 }
 
-/// Parses `bonsai_chat_distill.jsonl` (multi-turn `messages` array) into encoded conversations.
-fn load_bonsai_jsonl(
+/// Streams a pretty-printed ShareGPT JSON array (e.g. `WizardLM_evol_instruct_V2_143k.json`)
+/// line-by-line with O(1) Host RAM, extracting `conversations` turns (`from` / `value`).
+fn stream_sharegpt_json(
+    path: &Path,
+    trie: &CompactTrie,
+    packer: &mut SplitPacker,
+) -> Result<usize, String> {
+    let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let reader = BufReader::with_capacity(64 * 1024, f);
+    let mut count = 0usize;
+    let mut in_convs = false;
+    let mut cur_role = String::new();
+    let mut pending_user: Option<String> = None;
+    let mut turns: Vec<(String, String)> = Vec::new();
+
+    for line in reader.lines() {
+        let line = line.map_err(|e| format!("read {}: {e}", path.display()))?;
+        let trimmed = line.trim();
+        if !in_convs {
+            if trimmed.starts_with("\"conversations\"") {
+                in_convs = true;
+                turns.clear();
+                pending_user = None;
+                cur_role.clear();
+            }
+            continue;
+        }
+        if trimmed == "]" || trimmed == "]," {
+            if !turns.is_empty() {
+                let (toks, masks) = encode_turns(trie, &turns);
+                if !toks.is_empty() {
+                    packer.push(&toks, &masks)?;
+                    count += 1;
+                }
+            }
+            in_convs = false;
+            turns.clear();
+            pending_user = None;
+            cur_role.clear();
+            continue;
+        }
+        if trimmed.starts_with("\"from\"") {
+            if let Some(colon) = trimmed.find(':') {
+                let bytes = trimmed.as_bytes();
+                let mut pos = colon + 1;
+                skip_ws(bytes, &mut pos);
+                if let Some(role) = parse_json_string(bytes, &mut pos) {
+                    cur_role = role;
+                }
+            }
+        } else if trimmed.starts_with("\"value\"") {
+            if let Some(colon) = trimmed.find(':') {
+                let bytes = trimmed.as_bytes();
+                let mut pos = colon + 1;
+                skip_ws(bytes, &mut pos);
+                if let Some(val) = parse_json_string(bytes, &mut pos) {
+                    match cur_role.as_str() {
+                        "human" | "user" => pending_user = Some(val),
+                        "gpt" | "assistant" => {
+                            if let Some(u) = pending_user.take() {
+                                turns.push((u, val));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// Streams `openassistant_best_replies_train.jsonl` (`{"text": "### Human: ... ### Assistant: ..."}`).
+fn stream_guanaco_jsonl(
+    path: &Path,
+    trie: &CompactTrie,
+    packer: &mut SplitPacker,
+) -> Result<usize, String> {
+    let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let reader = BufReader::with_capacity(64 * 1024, f);
+    let mut count = 0usize;
+    for line in reader.lines() {
+        let line = line.map_err(|e| format!("read {}: {e}", path.display()))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut pos = 0usize;
+        let Some(fields) = parse_flat_json_object(trimmed.as_bytes(), &mut pos) else {
+            continue;
+        };
+        let Some((_, text)) = fields.into_iter().find(|(k, _)| k == "text") else {
+            continue;
+        };
+
+        let mut turns: Vec<(String, String)> = Vec::new();
+        for seg in text.split("### Human:") {
+            let seg = seg.trim();
+            if seg.is_empty() {
+                continue;
+            }
+            if let Some((u, a)) = seg.split_once("### Assistant:") {
+                let u = u.trim();
+                let a = a.trim();
+                if !u.is_empty() && !a.is_empty() {
+                    turns.push((u.to_string(), a.to_string()));
+                }
+            }
+        }
+        if !turns.is_empty() {
+            let (toks, masks) = encode_turns(trie, &turns);
+            if !toks.is_empty() {
+                packer.push(&toks, &masks)?;
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// Streams `TinyStoriesV2-GPT4-valid.txt` (`<|endoftext|>`-separated short stories)
+/// as `(user="Write a short story.", assistant=story)` pairs.
+fn stream_tinystories_txt(
+    path: &Path,
+    trie: &CompactTrie,
+    packer: &mut SplitPacker,
+) -> Result<usize, String> {
+    let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let reader = BufReader::with_capacity(64 * 1024, f);
+    let mut count = 0usize;
+    let mut story = String::new();
+    let mut first = true;
+
+    let mut flush_story = |s: &mut String, first_flag: &mut bool| -> Result<(), String> {
+        let trimmed = s.trim();
+        let is_first = *first_flag;
+        *first_flag = false;
+        // Skip partial leading fragment if file starts mid-sentence
+        if trimmed.len() >= 40 && (!is_first || trimmed.starts_with(|c: char| c.is_uppercase())) {
+            let (toks, masks) =
+                encode_turns(trie, &[("Write a short story.".to_string(), trimmed.to_string())]);
+            if !toks.is_empty() {
+                packer.push(&toks, &masks)?;
+                count += 1;
+            }
+        }
+        s.clear();
+        Ok(())
+    };
+
+    for line in reader.lines() {
+        let line = line.map_err(|e| format!("read {}: {e}", path.display()))?;
+        if line.contains("<|endoftext|>") {
+            for part in line.split("<|endoftext|>") {
+                if !part.is_empty() {
+                    if !story.is_empty() {
+                        story.push('\n');
+                    }
+                    story.push_str(part);
+                }
+                flush_story(&mut story, &mut first)?;
+            }
+        } else {
+            if !story.is_empty() {
+                story.push('\n');
+            }
+            story.push_str(&line);
+        }
+    }
+    if !story.trim().is_empty() {
+        flush_story(&mut story, &mut first)?;
+    }
+    Ok(count)
+}
+
+/// Parses `bonsai_chat_distill.jsonl` (multi-turn `messages` array) into the streaming packer.
+fn stream_bonsai_jsonl(
     path: &Path,
     trie: &CompactTrie,
     oversample: usize,
-    out: &mut Vec<(Vec<u16>, Vec<u8>)>,
+    packer: &mut SplitPacker,
 ) -> Result<usize, String> {
     let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let reader = BufReader::new(f);
@@ -356,7 +701,6 @@ fn load_bonsai_jsonl(
     for line in reader.lines() {
         let line = line.map_err(|e| format!("read {}: {e}", path.display()))?;
         let bytes = line.as_bytes();
-        // Find `"messages":[`
         let Some(msg_idx) = line.find("\"messages\"") else {
             continue;
         };
@@ -407,10 +751,10 @@ fn load_bonsai_jsonl(
             }
         }
         if !turns.is_empty() {
-            let encoded = encode_turns(trie, &turns);
-            if !encoded.0.is_empty() {
+            let (toks, masks) = encode_turns(trie, &turns);
+            if !toks.is_empty() {
                 for _ in 0..oversample.max(1) {
-                    out.push(encoded.clone());
+                    packer.push(&toks, &masks)?;
                 }
                 count += 1;
             }
@@ -419,63 +763,8 @@ fn load_bonsai_jsonl(
     Ok(count)
 }
 
-/// Packs encoded conversations into fixed `seq_len` sequences and writes a `MEIS` shard directly to `path`.
-/// Returns `(num_seqs, total_tokens, assistant_tokens)`.
-fn write_packed_meis(
-    samples: &[(Vec<u16>, Vec<u8>)],
-    indices: &[usize],
-    seq_len: usize,
-    path: &Path,
-) -> Result<(usize, usize, usize), String> {
-    // First pack into flat contiguous token & mask vectors
-    let mut all_toks: Vec<u16> = Vec::new();
-    let mut all_masks: Vec<u8> = Vec::new();
-    let mut total_tokens = 0usize;
-    let mut assistant_tokens = 0usize;
-
-    for &idx in indices {
-        let (ref toks, ref masks) = samples[idx];
-        total_tokens += toks.len();
-        assistant_tokens += masks.iter().filter(|&&m| m != 0).count();
-        all_toks.extend_from_slice(toks);
-        all_masks.extend_from_slice(masks);
-    }
-
-    if all_toks.is_empty() {
-        return Err(format!("no tokens to write for {}", path.display()));
-    }
-    let rem = all_toks.len() % seq_len;
-    if rem != 0 {
-        let pad = seq_len - rem;
-        all_toks.resize(all_toks.len() + pad, TOK_PAD);
-        all_masks.resize(all_masks.len() + pad, 0);
-    }
-    let num_seqs = all_toks.len() / seq_len;
-
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
-    }
-    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = BufWriter::new(f);
-    w.write_all(&SHARD_MAGIC).map_err(|e| e.to_string())?;
-    w.write_all(&(seq_len as u32).to_le_bytes())
-        .map_err(|e| e.to_string())?;
-    w.write_all(&(num_seqs as u32).to_le_bytes())
-        .map_err(|e| e.to_string())?;
-    w.write_all(&0u32.to_le_bytes())
-        .map_err(|e| e.to_string())?;
-
-    for &t in &all_toks {
-        w.write_all(&t.to_le_bytes()).map_err(|e| e.to_string())?;
-    }
-    w.write_all(&all_masks).map_err(|e| e.to_string())?;
-    w.flush().map_err(|e| e.to_string())?;
-
-    Ok((num_seqs, total_tokens, assistant_tokens))
-}
-
-/// Builds `public_chat_train.meis` and `public_chat_val.meis` (95/5 split) from `datasets_dir`
-/// + optional `bonsai_jsonl` + programmatic multi-turn recall/routing turns.
+/// Builds `public_chat_train.meis` and `public_chat_val.meis` (95/5 split) by streaming
+/// all recognized datasets in `datasets_dir` + optional `bonsai_jsonl` + programmatic turns.
 pub fn build_public_chat_shards(
     datasets_dir: &Path,
     bonsai_jsonl: Option<&Path>,
@@ -484,23 +773,41 @@ pub fn build_public_chat_shards(
     seq_len: usize,
 ) -> Result<PublicChatStats, String> {
     let trie = CompactTrie::p0_default();
-    let mut samples: Vec<(Vec<u16>, Vec<u8>)> = Vec::new();
+    let mut packer = SplitPacker::new(train_out, val_out, seq_len)?;
 
     let dolly_path = datasets_dir.join("databricks-dolly-15k.jsonl");
     if dolly_path.exists() {
-        let n = load_dolly_jsonl(&dolly_path, &trie, &mut samples)?;
+        let n = stream_dolly_jsonl(&dolly_path, &trie, &mut packer)?;
         println!("[public-chat] loaded {} conversations from {}", n, dolly_path.display());
     }
 
     let alpaca_path = datasets_dir.join("alpaca_data_cleaned.json");
     if alpaca_path.exists() {
-        let n = load_alpaca_json(&alpaca_path, &trie, &mut samples)?;
+        let n = stream_alpaca_json(&alpaca_path, &trie, &mut packer)?;
         println!("[public-chat] loaded {} conversations from {}", n, alpaca_path.display());
+    }
+
+    let wizard_path = datasets_dir.join("WizardLM_evol_instruct_V2_143k.json");
+    if wizard_path.exists() {
+        let n = stream_sharegpt_json(&wizard_path, &trie, &mut packer)?;
+        println!("[public-chat] loaded {} conversations from {}", n, wizard_path.display());
+    }
+
+    let guanaco_path = datasets_dir.join("openassistant_best_replies_train.jsonl");
+    if guanaco_path.exists() {
+        let n = stream_guanaco_jsonl(&guanaco_path, &trie, &mut packer)?;
+        println!("[public-chat] loaded {} conversations from {}", n, guanaco_path.display());
+    }
+
+    let stories_path = datasets_dir.join("TinyStoriesV2-GPT4-valid.txt");
+    if stories_path.exists() {
+        let n = stream_tinystories_txt(&stories_path, &trie, &mut packer)?;
+        println!("[public-chat] loaded {} stories from {}", n, stories_path.display());
     }
 
     if let Some(bp) = bonsai_jsonl {
         if bp.exists() {
-            let n = load_bonsai_jsonl(bp, &trie, 5, &mut samples)?;
+            let n = stream_bonsai_jsonl(bp, &trie, 5, &mut packer)?;
             println!(
                 "[public-chat] loaded {} multi-turn conversations (5x oversampled) from {}",
                 n,
@@ -513,7 +820,6 @@ pub fn build_public_chat_shards(
     let mut gen = DatasetGenerator::new(&trie, 2026_05);
     for _ in 0..500 {
         let s = gen.gen_multiturn_chat_sample();
-        // Strip leading TOK_BOS / trailing TOK_EOS if present so format matches `<|user|>...<|end|><|assistant|>...<|end|>`
         let start = if s.tokens.first().copied() == Some(mei_core::TOK_BOS) {
             1
         } else {
@@ -525,39 +831,16 @@ pub fn build_public_chat_shards(
             s.tokens.len()
         };
         if start < end {
-            samples.push((s.tokens[start..end].to_vec(), s.mask[start..end].to_vec()));
+            packer.push(&s.tokens[start..end], &s.mask[start..end])?;
         }
     }
 
-    if samples.is_empty() {
+    if packer.num_conversations == 0 {
         return Err(format!(
             "no public chat datasets found in {}",
             datasets_dir.display()
         ));
     }
 
-    // Deterministic Fisher-Yates shuffle
-    let mut indices: Vec<usize> = (0..samples.len()).collect();
-    let mut rng = XorShift64::new(2026_1221);
-    for i in (1..indices.len()).rev() {
-        let j = (rng.next_u64() as usize) % (i + 1);
-        indices.swap(i, j);
-    }
-
-    let val_count = (indices.len() / 20).max(1);
-    let train_count = indices.len().saturating_sub(val_count).max(1);
-    let train_idx = &indices[..train_count];
-    let val_idx = &indices[train_count..];
-
-    let (train_seqs, train_toks, train_asst) =
-        write_packed_meis(&samples, train_idx, seq_len, train_out)?;
-    let (val_seqs, val_toks, val_asst) = write_packed_meis(&samples, val_idx, seq_len, val_out)?;
-
-    Ok(PublicChatStats {
-        num_conversations: samples.len(),
-        train_seqs,
-        val_seqs,
-        total_tokens: train_toks + val_toks,
-        assistant_tokens: train_asst + val_asst,
-    })
+    packer.finish()
 }
