@@ -542,4 +542,9 @@ impl<'a> CpuRuntime<'a> {
         }
         next[0]
     }
+
+    /// Returns the logits slice (`len == vocab`) from the most recent `decode_step` / `prefill` for stream 0.
+    pub fn last_logits(&self) -> &[f32] {
+        &self.scratch.logits[..self.scratch.vocab]
+    }
 }

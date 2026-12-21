@@ -17,11 +17,14 @@ use mei_core::{CompactTrie, DatasetGenerator, PackedShard};
 use mei_train::blt_corpus::{prepare_batch_from_u16, AsyncBatchPrefetcher, BltChatCorpus};
 use mei_train::mem::self_rss;
 use mei_train::model::{LoopedT2Trainer, TrainConfig};
+use mei_train::public_chat::build_public_chat_shards;
 use mei_train::shard::ShardSource;
 
 struct CliArgs {
     arch: String,
     blt_chat: bool,
+    public_chat: Option<PathBuf>,
+    build_only: bool,
     jsonl_path: Option<PathBuf>,
     train_shard: Option<PathBuf>,
     val_shard: Option<PathBuf>,
@@ -40,6 +43,8 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut cli = CliArgs {
         arch: "micro".to_string(),
         blt_chat: false,
+        public_chat: None,
+        build_only: false,
         jsonl_path: None,
         train_shard: None,
         val_shard: None,
@@ -62,6 +67,15 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--blt-chat" => {
                 cli.blt_chat = true;
+            }
+            "--public-chat" => {
+                i += 1;
+                cli.public_chat = Some(PathBuf::from(
+                    args.get(i).ok_or("--public-chat requires a directory path")?,
+                ));
+            }
+            "--build-only" => {
+                cli.build_only = true;
             }
             "--jsonl" => {
                 i += 1;
@@ -204,8 +218,46 @@ fn main() -> Result<(), String> {
     let out_path = cli.out_path.unwrap_or_else(|| {
         repo_root
             .join("target")
-            .join(if cli.blt_chat { "chat.mei" } else { default_out })
+            .join(if cli.blt_chat || cli.public_chat.is_some() {
+                "chat.mei"
+            } else {
+                default_out
+            })
     });
+
+    // If --public-chat <dir> is given, build (or reuse) target/public_chat_train.meis & public_chat_val.meis
+    let mut effective_train_shard = cli.train_shard.clone();
+    let mut effective_val_shard = cli.val_shard.clone();
+    if let Some(ref datasets_dir) = cli.public_chat {
+        let train_meis = repo_root.join("target").join("public_chat_train.meis");
+        let val_meis = repo_root.join("target").join("public_chat_val.meis");
+        let bonsai_path = cli
+            .jsonl_path
+            .clone()
+            .unwrap_or_else(|| repo_root.join("target").join("bonsai_chat_distill.jsonl"));
+        if cli.build_only || !train_meis.exists() || !val_meis.exists() {
+            let stats = build_public_chat_shards(
+                datasets_dir,
+                Some(&bonsai_path),
+                &train_meis,
+                &val_meis,
+                cfg.seq_len,
+            )?;
+            println!(
+                "[public-chat] built shards: {} convs, {} total tokens ({} assistant), train_seqs={}, val_seqs={}",
+                stats.num_conversations,
+                stats.total_tokens,
+                stats.assistant_tokens,
+                stats.train_seqs,
+                stats.val_seqs
+            );
+            if cli.build_only {
+                return Ok(());
+            }
+        }
+        effective_train_shard = Some(train_meis);
+        effective_val_shard = Some(val_meis);
+    }
 
     let trie = CompactTrie::p0_default();
     let vulkan_root = repo_root.join("..").join("little-infer").join("vulkan");
@@ -334,7 +386,7 @@ fn main() -> Result<(), String> {
         let (lf, _) = trainer.evaluate_batch(&eval_batch)?;
         final_loss = lf;
     } else {
-        let mut train_shard = match &cli.train_shard {
+        let mut train_shard = match &effective_train_shard {
             Some(p) => ShardSource::open_file(p)?,
             None => {
                 let mut gen = DatasetGenerator::new(&trie, 2026_01);
@@ -342,9 +394,18 @@ fn main() -> Result<(), String> {
                 ShardSource::InMemory(PackedShard::pack(&samples, cfg.seq_len))
             }
         };
+        let mut val_shard = match &effective_val_shard {
+            Some(p) => Some(ShardSource::open_file(p)?),
+            None => None,
+        };
         let (l0, _, _) = trainer.evaluate_source(&mut train_shard, 2)?;
         init_loss = l0;
-        println!("Step    0 | train_loss={:.4}", init_loss);
+        if let Some(ref mut vs) = val_shard {
+            let (v0, _, _) = trainer.evaluate_source(vs, 4)?;
+            println!("Step    0 | train_loss={:.4} | val_loss={:.4}", init_loss, v0);
+        } else {
+            println!("Step    0 | train_loss={:.4}", init_loss);
+        }
 
         let mut batch_toks = vec![0u16; m];
         let mut batch_masks = vec![0u8; m];
@@ -376,19 +437,36 @@ fn main() -> Result<(), String> {
                 let elapsed = train_t0.elapsed().as_secs_f64();
                 let tok_s = (step * m) as f64 / elapsed.max(1e-6);
                 let rss = self_rss();
-                println!(
-                    "Step {:4} | lr={:.5} | loss={:.4} | {:.0} tok/s | PeakRSS={:.2} MiB",
-                    step,
-                    lr,
-                    metrics.loss,
-                    tok_s,
-                    rss.peak_working_set_bytes as f64 / (1024.0 * 1024.0)
-                );
+                if let Some(ref mut vs) = val_shard {
+                    let (vl, _, _) = trainer.evaluate_source(vs, 4)?;
+                    println!(
+                        "Step {:4} | lr={:.5} | loss={:.4} | val_loss={:.4} | {:.0} tok/s | PeakRSS={:.2} MiB",
+                        step,
+                        lr,
+                        metrics.loss,
+                        vl,
+                        tok_s,
+                        rss.peak_working_set_bytes as f64 / (1024.0 * 1024.0)
+                    );
+                } else {
+                    println!(
+                        "Step {:4} | lr={:.5} | loss={:.4} | {:.0} tok/s | PeakRSS={:.2} MiB",
+                        step,
+                        lr,
+                        metrics.loss,
+                        tok_s,
+                        rss.peak_working_set_bytes as f64 / (1024.0 * 1024.0)
+                    );
+                }
             }
         }
         train_secs = train_t0.elapsed().as_secs_f64();
         let (lf, _, _) = trainer.evaluate_source(&mut train_shard, 2)?;
         final_loss = lf;
+        if let Some(ref mut vs) = val_shard {
+            let (vf, _, _) = trainer.evaluate_source(vs, 8)?;
+            println!("Final val_loss={:.4}", vf);
+        }
     }
 
     let patch_tok_s = total_patches_processed as f64 / train_secs.max(1e-6);

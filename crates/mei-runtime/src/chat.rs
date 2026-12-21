@@ -210,11 +210,123 @@ pub struct ChatTurnResult {
     pub peak_rss_bytes: u64,
 }
 
+/// Sampling configuration for autoregressive chat decode.
+#[derive(Debug, Clone, Copy)]
+pub struct SamplingConfig {
+    pub greedy: bool,
+    pub top_k: usize,
+    pub temperature: f32,
+    pub repetition_penalty: f32,
+    pub seed: u64,
+}
+
+impl Default for SamplingConfig {
+    fn default() -> Self {
+        Self {
+            greedy: false,
+            top_k: 20,
+            temperature: 0.7,
+            repetition_penalty: 1.15,
+            seed: 2026_0512,
+        }
+    }
+}
+
+/// Deterministic XorShift64 PRNG for sampling.
+struct SamplerRng {
+    state: u64,
+}
+
+impl SamplerRng {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed },
+        }
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        ((x >> 40) as f32) / ((1u32 << 24) as f32)
+    }
+}
+
+/// Samples a token ID from `logits` using optional repetition penalty, top-k, and temperature.
+pub fn sample_token(
+    logits: &[f32],
+    recent_tokens: &[u16],
+    cfg: &SamplingConfig,
+    rng_state: &mut u64,
+) -> u16 {
+    if cfg.greedy || cfg.temperature <= 0.0 {
+        let mut best_id = 0u16;
+        let mut best_val = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_val {
+                best_val = v;
+                best_id = i as u16;
+            }
+        }
+        return best_id;
+    }
+
+    let mut adjusted = logits.to_vec();
+    if cfg.repetition_penalty > 1.0 {
+        let window_start = recent_tokens.len().saturating_sub(64);
+        for &tok in &recent_tokens[window_start..] {
+            let idx = tok as usize;
+            if idx < adjusted.len() {
+                if adjusted[idx] > 0.0 {
+                    adjusted[idx] /= cfg.repetition_penalty;
+                } else {
+                    adjusted[idx] *= cfg.repetition_penalty;
+                }
+            }
+        }
+    }
+
+    let k = cfg.top_k.max(1).min(adjusted.len());
+    let mut top: Vec<(u16, f32)> = adjusted
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (i as u16, v))
+        .collect();
+    top.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+    top.truncate(k);
+
+    let max_l = top.iter().map(|&(_, v)| v).fold(f32::NEG_INFINITY, f32::max);
+    let inv_t = 1.0 / cfg.temperature.max(1e-4);
+    let mut probs = Vec::with_capacity(k);
+    let mut sum = 0.0f32;
+    for &(id, v) in &top {
+        let p = ((v - max_l) * inv_t).exp();
+        sum += p;
+        probs.push((id, p));
+    }
+
+    let mut rng = SamplerRng::new(*rng_state);
+    let r = rng.next_f32() * sum;
+    *rng_state = rng.state;
+    let mut acc = 0.0f32;
+    for &(id, p) in &probs {
+        acc += p;
+        if acc >= r {
+            return id;
+        }
+    }
+    probs[0].0
+}
+
 /// Stateful multi-turn chat session with live `<|call:name|>` cartridge swapping.
 pub struct ChatSession<'a> {
     pub rt: CpuRuntime<'a>,
     pub trie: CompactTrie,
     pub math_path: Option<PathBuf>,
+    pub sampling: SamplingConfig,
+    pub rng_state: u64,
 }
 
 impl<'a> ChatSession<'a> {
@@ -223,6 +335,15 @@ impl<'a> ChatSession<'a> {
         cartridge_bytes: &[u8],
         math_path: Option<PathBuf>,
     ) -> Result<Self, String> {
+        Self::with_sampling(model, cartridge_bytes, math_path, SamplingConfig::default())
+    }
+
+    pub fn with_sampling(
+        model: &'a MeiModel<'a>,
+        cartridge_bytes: &[u8],
+        math_path: Option<PathBuf>,
+        sampling: SamplingConfig,
+    ) -> Result<Self, String> {
         let trie = MeiCartridgeRef::parse(cartridge_bytes)
             .ok()
             .and_then(|c| c.section(SectionId::Trie))
@@ -230,10 +351,13 @@ impl<'a> ChatSession<'a> {
             .unwrap_or_else(CompactTrie::p0_default);
         let loops = model.config.default_loops.max(1) as usize;
         let rt = CpuRuntime::new(model, 1, loops);
+        let rng_state = sampling.seed;
         Ok(Self {
             rt,
             trie,
             math_path,
+            sampling,
+            rng_state,
         })
     }
 
@@ -275,9 +399,15 @@ impl<'a> ChatSession<'a> {
         prompt_u16.push(TOK_ASSISTANT);
 
         let prompt_u32: Vec<u32> = prompt_u16.iter().map(|&t| t as u32).collect();
-        let mut cur_tok = self.rt.prefill(&prompt_u32) as u16;
-
+        let _ = self.rt.prefill(&prompt_u32);
         let mut out_tokens: Vec<u16> = Vec::new();
+        let mut cur_tok = sample_token(
+            self.rt.last_logits(),
+            &out_tokens,
+            &self.sampling,
+            &mut self.rng_state,
+        );
+
         let mut generated = 0usize;
         let mut swaps = 0usize;
         let mut next = [0u32; 1];
@@ -296,7 +426,12 @@ impl<'a> ChatSession<'a> {
                 let mut payload_toks = Vec::new();
                 for _ in 0..64 {
                     self.rt.decode_step(&[cur_tok as u32], &mut next);
-                    cur_tok = next[0] as u16;
+                    cur_tok = sample_token(
+                        self.rt.last_logits(),
+                        &out_tokens,
+                        &self.sampling,
+                        &mut self.rng_state,
+                    );
                     generated += 1;
                     if cur_tok == TOK_END || cur_tok == TOK_EOS {
                         out_tokens.push(cur_tok);
@@ -318,15 +453,29 @@ impl<'a> ChatSession<'a> {
                 out_tokens.extend_from_slice(&inject_u16);
 
                 let inject_u32: Vec<u32> = inject_u16.iter().map(|&t| t as u32).collect();
-                cur_tok = self.rt.prefill(&inject_u32) as u16;
+                let _ = self.rt.prefill(&inject_u32);
+                cur_tok = sample_token(
+                    self.rt.last_logits(),
+                    &out_tokens,
+                    &self.sampling,
+                    &mut self.rng_state,
+                );
                 continue;
             }
 
             out_tokens.push(cur_tok);
             generated += 1;
             self.rt.decode_step(&[cur_tok as u32], &mut next);
-            cur_tok = next[0] as u16;
+            cur_tok = sample_token(
+                self.rt.last_logits(),
+                &out_tokens,
+                &self.sampling,
+                &mut self.rng_state,
+            );
         }
+
+        // Feed TOK_END into KV cache so the next turn sees exact `<|assistant|>...<|end|><|user|>` alignment
+        self.rt.decode_step(&[TOK_END as u32], &mut next);
 
         let elapsed = t0.elapsed().as_secs_f64();
         let tps = generated as f64 / elapsed.max(1e-6);
@@ -388,6 +537,7 @@ pub fn run_chat_cli(args: &[String]) -> Result<(), String> {
     let mut math_path: Option<PathBuf> = None;
     let mut scripted_prompt: Option<String> = None;
     let mut max_tokens: usize = 64;
+    let mut sampling = SamplingConfig::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -419,6 +569,30 @@ pub fn run_chat_cli(args: &[String]) -> Result<(), String> {
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --max-tokens: {e}"))?;
             }
+            "--greedy" => {
+                sampling.greedy = true;
+            }
+            "--temp" => {
+                i += 1;
+                let s = args.get(i).ok_or("--temp requires a float")?;
+                sampling.temperature = s
+                    .parse::<f32>()
+                    .map_err(|e| format!("invalid --temp: {e}"))?;
+            }
+            "--top-k" => {
+                i += 1;
+                let s = args.get(i).ok_or("--top-k requires a number")?;
+                sampling.top_k = s
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --top-k: {e}"))?;
+            }
+            "--rep-penalty" => {
+                i += 1;
+                let s = args.get(i).ok_or("--rep-penalty requires a float")?;
+                sampling.repetition_penalty = s
+                    .parse::<f32>()
+                    .map_err(|e| format!("invalid --rep-penalty: {e}"))?;
+            }
             other => return Err(format!("unknown --chat argument: {other}")),
         }
         i += 1;
@@ -428,7 +602,7 @@ pub fn run_chat_cli(args: &[String]) -> Result<(), String> {
     let mmap = open_mmap(&chat_path)
         .map_err(|e| format!("mmap {}: {e}", chat_path.display()))?;
     let model = MeiModel::from_cartridge_bytes(mmap.as_slice())?;
-    let mut session = ChatSession::new(&model, mmap.as_slice(), math_path)?;
+    let mut session = ChatSession::with_sampling(&model, mmap.as_slice(), math_path, sampling)?;
 
     let init_rss = self_rss();
     println!(
