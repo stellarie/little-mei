@@ -89,6 +89,12 @@ pub struct GemmT2Kernel {
     pub bn: u32,
 }
 
+pub const KERNEL_B128X64_T8: GemmT2Kernel = GemmT2Kernel {
+    name: "gemm_t2_b128x64_t8",
+    bm: 128,
+    bn: 64,
+};
+
 pub const KERNEL_B64X64_T8: GemmT2Kernel = GemmT2Kernel {
     name: "gemm_t2_b64x64_t8",
     bm: 64,
@@ -107,6 +113,41 @@ pub const KERNEL_B16X64_T4: GemmT2Kernel = GemmT2Kernel {
     bn: 64,
 };
 
+const STREAM_CHUNK_ROWS: usize = 4096;
+
+fn stream_pq2_into_vk(
+    gguf: &mut GgufStream,
+    name: &str,
+    n: usize,
+    k: usize,
+    dst_row_offset: usize,
+    wt: &VkBuf<'_>,
+    wsc: &VkBuf<'_>,
+    layout: Pq2Layout,
+    code_map: Pq2CodeMap,
+) -> Result<(), String> {
+    let nb = k / 128;
+    let nw = k / 16;
+    let row_raw_bytes = nb * 34;
+    let max_chunk = n.min(STREAM_CHUNK_ROWS);
+    let mut raw_buf = vec![0u8; max_chunk * row_raw_bytes];
+
+    let mut r0 = 0usize;
+    while r0 < n {
+        let rc = (n - r0).min(STREAM_CHUNK_ROWS);
+        let raw_slice = &mut raw_buf[..rc * row_raw_bytes];
+        gguf.read_pq2_rows_into(name, r0, rc, k, raw_slice)?;
+        let (words, scales) = repack_pq2_to_vk_t2(raw_slice, rc, k, layout, code_map);
+        let dst_r = dst_row_offset + r0;
+        let wt_off = (dst_r * nw * 4) as u64;
+        let wsc_off = (dst_r * nb * 2) as u64;
+        wt.write_slice(wt_off, &words)?;
+        wsc.write_slice(wsc_off, &scales)?;
+        r0 += rc;
+    }
+    Ok(())
+}
+
 fn upload_t2_tensor<'a>(
     ctx: &'a VkCtx,
     gguf: &mut GgufStream,
@@ -116,11 +157,11 @@ fn upload_t2_tensor<'a>(
     layout: Pq2Layout,
     code_map: Pq2CodeMap,
 ) -> Result<T2Weight<'a>, String> {
-    let raw = gguf.read_tensor_bytes(name)?;
-    let (words, scales) = repack_pq2_to_vk_t2(&raw, n, k, layout, code_map);
-    drop(raw);
-    let wt = ctx.alloc_slice(&words, &format!("{name}.wt"))?;
-    let wsc = ctx.alloc_slice(&scales, &format!("{name}.wsc"))?;
+    let nb = k / 128;
+    let nw = k / 16;
+    let wt = ctx.alloc((n * nw * 4) as u64, false, &format!("{name}.wt"))?;
+    let wsc = ctx.alloc((n * nb * 2) as u64, false, &format!("{name}.wsc"))?;
+    stream_pq2_into_vk(gguf, name, n, k, 0, &wt, &wsc, layout, code_map)?;
     Ok(T2Weight {
         wt,
         wsc,
@@ -141,24 +182,10 @@ fn upload_fused_gate_up<'a>(
 ) -> Result<T2Weight<'a>, String> {
     let nb = d / 128;
     let nw = d / 16;
-    let mut words = Vec::with_capacity(2 * f * nw);
-    let mut scales = Vec::with_capacity(2 * f * nb);
-
-    {
-        let raw_g = gguf.read_tensor_bytes(gate_name)?;
-        let (wg, sg) = repack_pq2_to_vk_t2(&raw_g, f, d, layout, code_map);
-        words.extend_from_slice(&wg);
-        scales.extend_from_slice(&sg);
-    }
-    {
-        let raw_u = gguf.read_tensor_bytes(up_name)?;
-        let (wu, su) = repack_pq2_to_vk_t2(&raw_u, f, d, layout, code_map);
-        words.extend_from_slice(&wu);
-        scales.extend_from_slice(&su);
-    }
-
-    let wt = ctx.alloc_slice(&words, &format!("{gate_name}+up.wt"))?;
-    let wsc = ctx.alloc_slice(&scales, &format!("{gate_name}+up.wsc"))?;
+    let wt = ctx.alloc((2 * f * nw * 4) as u64, false, &format!("{gate_name}+up.wt"))?;
+    let wsc = ctx.alloc((2 * f * nb * 2) as u64, false, &format!("{gate_name}+up.wsc"))?;
+    stream_pq2_into_vk(gguf, gate_name, f, d, 0, &wt, &wsc, layout, code_map)?;
+    stream_pq2_into_vk(gguf, up_name, f, d, f, &wt, &wsc, layout, code_map)?;
     Ok(T2Weight {
         wt,
         wsc,

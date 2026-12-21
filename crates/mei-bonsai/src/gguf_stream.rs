@@ -247,6 +247,34 @@ impl GgufStream {
         Ok(buf)
     }
 
+    /// Reads a contiguous range of rows `[row_start .. row_start + row_count)` of a `TYPE_142`
+    /// 2D tensor `[N, K]` into `dst` (which must have length `row_count * (K/128) * 34`).
+    pub fn read_pq2_rows_into(
+        &mut self,
+        name: &str,
+        row_start: usize,
+        row_count: usize,
+        k: usize,
+        dst: &mut [u8],
+    ) -> Result<(), String> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("missing tensor: {name}"))?;
+        let nb = k / PQ2_BLOCK_ELEMS;
+        let row_bytes = nb * PQ2_BLOCK_BYTES;
+        let nbytes = row_count * row_bytes;
+        assert_eq!(dst.len(), nbytes);
+        let off = self.data_offset + info.offset + (row_start * row_bytes) as u64;
+        self.file
+            .seek(SeekFrom::Start(off))
+            .map_err(|e| format!("seek {name}[{row_start}..]: {e}"))?;
+        self.file
+            .read_exact(dst)
+            .map_err(|e| format!("read {name}[{row_start}..]: {e}"))?;
+        Ok(())
+    }
+
     pub fn read_f32_tensor(&mut self, name: &str) -> Result<Vec<f32>, String> {
         let raw = self.read_tensor_bytes(name)?;
         if raw.len() % 4 != 0 {

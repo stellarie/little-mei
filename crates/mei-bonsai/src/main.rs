@@ -8,8 +8,8 @@ use little_vk::host::VkCtx;
 use little_vk::shaders::ShaderLib;
 use mei_bonsai::mem::self_rss;
 use mei_bonsai::model::{
-    record_forward_pass, BatchWorkspace, BonsaiModel, GemmT2Kernel, KERNEL_B16X64_T4,
-    KERNEL_B32X64_T4, KERNEL_B64X64_T8,
+    record_forward_pass, BatchWorkspace, BonsaiModel, GemmT2Kernel, KERNEL_B128X64_T8,
+    KERNEL_B16X64_T4, KERNEL_B32X64_T4, KERNEL_B64X64_T8,
 };
 
 fn default_vk_repo() -> PathBuf {
@@ -22,8 +22,10 @@ fn pick_kernels_for_batch(batch: usize) -> Vec<GemmT2Kernel> {
         vec![KERNEL_B16X64_T4, KERNEL_B64X64_T8]
     } else if batch <= 32 {
         vec![KERNEL_B32X64_T4, KERNEL_B64X64_T8]
-    } else {
+    } else if batch <= 64 {
         vec![KERNEL_B64X64_T8]
+    } else {
+        vec![KERNEL_B64X64_T8, KERNEL_B128X64_T8]
     }
 }
 
@@ -35,7 +37,7 @@ fn main() {
     }
 
     let model_path = PathBuf::from(&args[1]);
-    let mut batches: Vec<usize> = vec![1, 8, 16, 32, 64];
+    let mut batches: Vec<usize> = vec![1, 8, 16, 32, 64, 128, 256];
     let mut steps: usize = 16;
     let mut warmup: usize = 2;
     let mut vk_repo = default_vk_repo();
