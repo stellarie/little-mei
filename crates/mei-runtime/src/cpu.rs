@@ -53,7 +53,20 @@ impl KvCache {
 
     #[inline]
     pub fn write_kv(&mut self, layer: usize, b: usize, k_row: &[f32], v_row: &[f32]) {
-        let slot = self.pos[b] % self.window;
+        let pos = self.pos[b];
+        self.write_kv_at(layer, b, pos, k_row, v_row);
+    }
+
+    #[inline]
+    pub fn write_kv_at(
+        &mut self,
+        layer: usize,
+        b: usize,
+        pos: usize,
+        k_row: &[f32],
+        v_row: &[f32],
+    ) {
+        let slot = pos % self.window;
         let idx = self.slot_index(layer, b, slot);
         let base = idx * self.kv_dim;
 
@@ -135,6 +148,52 @@ impl CpuScratch {
             xs: vec![0.0; max_batch],
             bsum: vec![0i32; max_batch * (max_k / 128)],
             scores: vec![0.0; cfg.context_window as usize],
+        }
+    }
+}
+
+/// Maximum tokens processed per batched prefill chunk so temporary scratch stays small
+/// (`~5.7 MiB` on 212M) and `PeakWorkingSetSize` remains well below 90 MiB.
+const PREFILL_MAX_CHUNK: usize = 64;
+
+/// Temporary activation scratch for chunked batched prompt prefill (stream 0).
+struct PrefillScratch {
+    x: Vec<f32>,
+    x_orig: Vec<f32>,
+    h: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn_out: Vec<f32>,
+    proj_out: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    xq: Vec<i8>,
+    xs: Vec<f32>,
+    bsum: Vec<i32>,
+}
+
+impl PrefillScratch {
+    fn new(model: &MeiModel<'_>, max_chunk: usize) -> Self {
+        let cfg = &model.config;
+        let d = cfg.d_model as usize;
+        let f = cfg.d_ff as usize;
+        let kv_dim = (cfg.n_kv_heads as usize) * (cfg.head_dim as usize);
+        let max_k = t2_kp(d.max(f));
+        Self {
+            x: vec![0.0; max_chunk * d],
+            x_orig: vec![0.0; max_chunk * d],
+            h: vec![0.0; max_chunk * d],
+            q: vec![0.0; max_chunk * d],
+            k: vec![0.0; max_chunk * kv_dim],
+            v: vec![0.0; max_chunk * kv_dim],
+            attn_out: vec![0.0; max_chunk * d],
+            proj_out: vec![0.0; max_chunk * d],
+            gate: vec![0.0; max_chunk * f],
+            up: vec![0.0; max_chunk * f],
+            xq: vec![0i8; max_chunk * max_k],
+            xs: vec![0.0; max_chunk],
+            bsum: vec![0i32; max_chunk * (max_k / 128)],
         }
     }
 }
@@ -572,13 +631,216 @@ impl<'a> CpuRuntime<'a> {
         self.kv.advance(batch);
     }
 
-    /// Runs sequential prefill over a prompt for stream 0.
-    pub fn prefill(&mut self, prompt: &[u32]) -> u32 {
-        let mut next = [0u32; 1];
-        for &tok in prompt {
-            self.decode_step(&[tok], &mut next);
+    fn run_prefill_layer(
+        &mut self,
+        layer: &LayerWeights<'a>,
+        eff_idx: usize,
+        m: usize,
+        start_pos: usize,
+        ps: &mut PrefillScratch,
+    ) {
+        let d = self.scratch.d;
+        let f = self.scratch.f;
+        let kv_dim = self.scratch.kv_dim;
+        let n_heads = self.model.config.n_heads as usize;
+        let n_kv_heads = self.model.config.n_kv_heads as usize;
+        let head_dim = self.model.config.head_dim as usize;
+        let max_t = self.max_threads;
+
+        // 1. Attn RMSNorm + single activation quantization reused for batched Q, K, V GEMMs
+        rmsnorm_rows(&ps.x, layer.norm_attn, &mut ps.h, m, d);
+        quantize_act(&ps.h, m, d, &mut ps.xq, &mut ps.xs, &mut ps.bsum);
+        t2_matvec_or_gemm_q(&ps.xq, &ps.xs, &ps.bsum, m, &layer.wq, &mut ps.q, max_t);
+        t2_matvec_or_gemm_q(&ps.xq, &ps.xs, &ps.bsum, m, &layer.wk, &mut ps.k, max_t);
+        t2_matvec_or_gemm_q(&ps.xq, &ps.xs, &ps.bsum, m, &layer.wv, &mut ps.v, max_t);
+
+        // 2. Per-token RoPE + sequential KV write + causal GQA/MQA attention over stream 0
+        let inv_sqrt_hd = 1.0 / (head_dim as f32).sqrt();
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let use_avx2 =
+            head_dim == 64 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        let use_avx2 = false;
+
+        for s in 0..m {
+            let pos = start_pos + s;
+            apply_rope_inplace(&mut ps.q[s * d..(s + 1) * d], n_heads, head_dim, pos);
+            apply_rope_inplace(&mut ps.k[s * kv_dim..(s + 1) * kv_dim], n_kv_heads, head_dim, pos);
+
+            let k_row = &ps.k[s * kv_dim..(s + 1) * kv_dim];
+            let v_row = &ps.v[s * kv_dim..(s + 1) * kv_dim];
+            self.kv.write_kv_at(eff_idx, 0, pos, k_row, v_row);
+
+            let valid_len = (pos + 1).min(self.kv.window);
+            let q_s = &ps.q[s * d..(s + 1) * d];
+            let out_s = &mut ps.attn_out[s * d..(s + 1) * d];
+            out_s.fill(0.0);
+
+            for h_idx in 0..n_heads {
+                let kv_h = h_idx * n_kv_heads / n_heads;
+                let q_head = &q_s[h_idx * head_dim..(h_idx + 1) * head_dim];
+                let mut max_s = f32::NEG_INFINITY;
+                for t in 0..valid_len {
+                    let slot = t % self.kv.window;
+                    let idx = self.kv.slot_index(eff_idx, 0, slot);
+                    let ks = self.kv.k_s[idx];
+                    let k_base = idx * kv_dim + kv_h * head_dim;
+                    let dot = if use_avx2 {
+                        dot_f32_i8_64(q_head, &self.kv.k_q[k_base..k_base + 64])
+                    } else {
+                        let mut d_acc = 0.0f32;
+                        for j in 0..head_dim {
+                            d_acc += q_head[j] * (self.kv.k_q[k_base + j] as f32);
+                        }
+                        d_acc
+                    };
+                    let sc = dot * ks * inv_sqrt_hd;
+                    self.scratch.scores[t] = sc;
+                    if sc > max_s {
+                        max_s = sc;
+                    }
+                }
+                let mut sum_exp = 0.0f32;
+                for t in 0..valid_len {
+                    let e = (self.scratch.scores[t] - max_s).exp();
+                    self.scratch.scores[t] = e;
+                    sum_exp += e;
+                }
+                let inv_sum = 1.0 / sum_exp.max(1e-9);
+                let out_head = &mut out_s[h_idx * head_dim..(h_idx + 1) * head_dim];
+                for t in 0..valid_len {
+                    let p = self.scratch.scores[t] * inv_sum;
+                    let slot = t % self.kv.window;
+                    let idx = self.kv.slot_index(eff_idx, 0, slot);
+                    let pv = p * self.kv.v_s[idx];
+                    let v_base = idx * kv_dim + kv_h * head_dim;
+                    if use_avx2 {
+                        axpy_f32_i8_64(out_head, pv, &self.kv.v_q[v_base..v_base + 64]);
+                    } else {
+                        for j in 0..head_dim {
+                            out_head[j] += pv * (self.kv.v_q[v_base + j] as f32);
+                        }
+                    }
+                }
+            }
         }
-        next[0]
+
+        // 3. Batched output projection Wo + residual add
+        quantize_act(&ps.attn_out, m, d, &mut ps.xq, &mut ps.xs, &mut ps.bsum);
+        t2_matvec_or_gemm_q(&ps.xq, &ps.xs, &ps.bsum, m, &layer.wo, &mut ps.proj_out, max_t);
+        for i in 0..m * d {
+            ps.x[i] += ps.proj_out[i];
+        }
+
+        // 4. FFN RMSNorm + single activation quantization reused for batched Gate & Up GEMMs
+        rmsnorm_rows(&ps.x, layer.norm_ffn, &mut ps.h, m, d);
+        quantize_act(&ps.h, m, d, &mut ps.xq, &mut ps.xs, &mut ps.bsum);
+        t2_matvec_or_gemm_q(&ps.xq, &ps.xs, &ps.bsum, m, &layer.wg, &mut ps.gate, max_t);
+        t2_matvec_or_gemm_q(&ps.xq, &ps.xs, &ps.bsum, m, &layer.wu, &mut ps.up, max_t);
+
+        // 5. SwiGLU in-place into `gate`
+        for i in 0..m * f {
+            let g = ps.gate[i];
+            let silu = g / (1.0 + (-g).exp());
+            ps.gate[i] = silu * ps.up[i];
+        }
+
+        // 6. Batched down projection Wd + residual add
+        quantize_act(&ps.gate, m, f, &mut ps.xq, &mut ps.xs, &mut ps.bsum);
+        t2_matvec_or_gemm_q(&ps.xq, &ps.xs, &ps.bsum, m, &layer.wd, &mut ps.proj_out, max_t);
+        for i in 0..m * d {
+            ps.x[i] += ps.proj_out[i];
+        }
+    }
+
+    /// Runs chunked batched GEMM prefill over a prompt for stream 0.
+    pub fn prefill(&mut self, prompt: &[u32]) -> u32 {
+        if prompt.is_empty() {
+            return 0;
+        }
+        if prompt.len() == 1 {
+            let mut next = [0u32; 1];
+            self.decode_step(prompt, &mut next);
+            return next[0];
+        }
+
+        let d = self.scratch.d;
+        let vocab = self.scratch.vocab;
+        let max_chunk = prompt.len().min(PREFILL_MAX_CHUNK);
+        let mut ps = PrefillScratch::new(self.model, max_chunk);
+
+        let mut offset = 0usize;
+        while offset < prompt.len() {
+            let m = (prompt.len() - offset).min(PREFILL_MAX_CHUNK);
+            let chunk = &prompt[offset..offset + m];
+            let start_pos = self.kv.pos[0];
+
+            embed_lookup_q8(&self.model.embed_q8, chunk, &mut ps.x[..m * d]);
+
+            let mut eff_idx = 0usize;
+            for layer in &self.model.prelude {
+                self.run_prefill_layer(layer, eff_idx, m, start_pos, &mut ps);
+                eff_idx += 1;
+            }
+
+            ps.x_orig[..m * d].copy_from_slice(&ps.x[..m * d]);
+
+            for lp in 0..self.loops {
+                if lp > 0 {
+                    rmsnorm_rows(&ps.x, self.model.norm_loop, &mut ps.h, m, d);
+                    for i in 0..m * d {
+                        ps.x[i] = ps.h[i] + ps.x_orig[i];
+                    }
+                }
+                for layer in &self.model.core {
+                    self.run_prefill_layer(layer, eff_idx, m, start_pos, &mut ps);
+                    eff_idx += 1;
+                }
+            }
+
+            for layer in &self.model.coda {
+                self.run_prefill_layer(layer, eff_idx, m, start_pos, &mut ps);
+                eff_idx += 1;
+            }
+
+            self.kv.pos[0] += m;
+            offset += m;
+
+            if offset == prompt.len() {
+                let last_x = &ps.x[(m - 1) * d..m * d];
+                rmsnorm_rows(
+                    last_x,
+                    self.model.norm_final,
+                    &mut self.scratch.h[..d],
+                    1,
+                    d,
+                );
+                let threads = choose_threads(1, vocab, d, self.max_threads);
+                let rc = unsafe {
+                    ffi::little_q8_gemv(
+                        self.scratch.h.as_ptr(),
+                        self.model.embed_q8.wq.as_ptr(),
+                        self.model.embed_q8.scales.as_ptr(),
+                        vocab as i64,
+                        d as i64,
+                        self.scratch.logits.as_mut_ptr(),
+                        threads,
+                    )
+                };
+                debug_assert_eq!(rc, 0);
+            }
+        }
+
+        let row = &self.scratch.logits[..vocab];
+        let mut best_id = 0u32;
+        let mut best_val = f32::NEG_INFINITY;
+        for (i, &val) in row.iter().enumerate() {
+            if val > best_val {
+                best_val = val;
+                best_id = i as u32;
+            }
+        }
+        best_id
     }
 
     /// Returns the logits slice (`len == vocab`) from the most recent `decode_step` / `prefill` for stream 0.
@@ -724,5 +986,70 @@ mod simd_tests {
                 out_scalar[i]
             );
         }
+    }
+
+    #[test]
+    fn test_batched_prefill_matches_token_by_token() {
+        use crate::model::{compact_4m_config, write_synthetic_cartridge};
+        use std::fs;
+
+        let cfg = compact_4m_config();
+        let tmp_path = std::env::temp_dir().join("mei_runtime_test_batched_prefill.mei");
+        write_synthetic_cartridge(&cfg, &tmp_path).expect("write synthetic cartridge");
+        let bytes = fs::read(&tmp_path).expect("read synthetic cartridge");
+        let _ = fs::remove_file(&tmp_path);
+
+        let model = MeiModel::from_cartridge_bytes(&bytes).expect("parse synthetic model");
+        let loops = cfg.default_loops as usize;
+
+        // 70 tokens exercises multi-chunk prefill (64 + 6) and causal attention across chunks.
+        let prompt: Vec<u32> = (0..70)
+            .map(|i| ((i * 37 + 11) % (cfg.vocab_size as usize)) as u32)
+            .collect();
+
+        let mut rt_seq = CpuRuntime::new(&model, 1, loops);
+        let mut seq_next = [0u32; 1];
+        for &tok in &prompt {
+            rt_seq.decode_step(&[tok], &mut seq_next);
+        }
+
+        let mut rt_batched = CpuRuntime::new(&model, 1, loops);
+        let batched_next = rt_batched.prefill(&prompt);
+
+        assert_eq!(rt_batched.kv.pos[0], rt_seq.kv.pos[0]);
+        assert_eq!(batched_next, seq_next[0]);
+
+        let seq_logits = rt_seq.last_logits();
+        let batched_logits = rt_batched.last_logits();
+        assert_eq!(seq_logits.len(), batched_logits.len());
+        let mut max_diff = 0.0f32;
+        for (a, b) in seq_logits.iter().zip(batched_logits.iter()) {
+            let diff = (a - b).abs();
+            if diff > max_diff {
+                max_diff = diff;
+            }
+        }
+        assert!(
+            max_diff < 1e-3,
+            "batched prefill logits diverged from token-by-token: max_diff={max_diff}"
+        );
+
+        // Also verify one subsequent decode_step matches (validates Q8 KV cache equivalence).
+        let mut seq_after = [0u32; 1];
+        let mut batched_after = [0u32; 1];
+        rt_seq.decode_step(&[seq_next[0]], &mut seq_after);
+        rt_batched.decode_step(&[batched_next], &mut batched_after);
+        assert_eq!(batched_after[0], seq_after[0]);
+        let mut max_after_diff = 0.0f32;
+        for (a, b) in rt_seq.last_logits().iter().zip(rt_batched.last_logits().iter()) {
+            let diff = (a - b).abs();
+            if diff > max_after_diff {
+                max_after_diff = diff;
+            }
+        }
+        assert!(
+            max_after_diff < 1e-3,
+            "post-prefill decode logits diverged: max_after_diff={max_after_diff}"
+        );
     }
 }
