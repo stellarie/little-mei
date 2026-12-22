@@ -4,25 +4,38 @@
 
 **Modular sub-100 MB ternary specialist models on little-stack~**
 
+English · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md)
+
 `stellarie/little-mei` (≧∀≦)
 
 </div>
 
-> Architecture and design prototype. No runnable binary or training code is committed yet.
-> Read the full master architecture & engineering specification in **[docs/PLAN.md](docs/PLAN.md)**.
+> Read the full architecture and engineering specification in **[docs/PLAN.md](docs/PLAN.md)**.
 
 ## What is this?
 
-`little-mei` is a modular, zero-Python inference and specialist-training design built on [little-stack](https://github.com/stellarie/little-stack).
+`little-mei` is a modular, zero-Python inference and specialist-training workspace built on [little-stack](https://github.com/stellarie/little-stack).
 
 It combines two parts:
 
-- **Rust orchestrator + C/SPIR-V kernels (`little-mei`).** Runs one `mmap`-mapped `.mei` cartridge at a time under a hard `<= 100 MB` resident RAM ceiling using `little-gemm` (`t2`/`q8`) C kernels for inference and `little-vk` (Vulkan 1.3 SPIR-V) for zero-Python training.
-- **Swappable `.mei` specialist cartridges.** Independent domain models (`chat.mei`, `math.mei`, `code.mei`, `arch.mei`) with per-specialist 2,048-token compact tries, routed over `<|call:name|>` tags.
+- **Rust workspace + native kernels (`little-mei`).** Runs one `mmap`-mapped `.mei` cartridge at a time under a `<= 100 MB` resident RAM ceiling using `little-gemm` (`t2`/`q8`) C kernels on CPU and `little-vk` (Vulkan 1.3 SPIR-V) on GPU.
+- **Swappable `.mei` specialist cartridges.** Independent domain models (`chat.mei`, `math.mei`, `code.mei`, `arch.mei`) with per-specialist 2,048-token compact tries or BLT entropy patches, routed over `<|call:name|>` tags.
 
-You chat with `chat.mei` as the front door, and the Rust orchestrator swaps in specialist cartridges or deterministic tools on demand ♡
+You chat with `chat.mei` as the front door, and the orchestrator swaps in specialist cartridges or tools on demand ♡
 
-<p align="center"><img src="docs/architecture.png" alt="Architecture of little-mei showing the native C orchestrator at the top, a 100 MB resident RAM box containing L1 circular KV, L2 summary state, one active mmap-mapped .mei cartridge, and little-gemm C kernels in the middle, and on-disk specialist cartridges chat.mei, math.mei, code.mei, arch.mei, plus tools and L3 external memory at the bottom." width="860"></p>
+<p align="center"><img src="docs/architecture.png" alt="Architecture of little-mei showing the native orchestrator at the top, a 100 MB resident RAM box containing L1 circular KV, L2 summary state, one active mmap-mapped .mei cartridge, and little-gemm C kernels in the middle, and on-disk specialist cartridges chat.mei, math.mei, code.mei, arch.mei, plus tools and L3 external memory at the bottom." width="860"></p>
+
+## Workspace crates
+
+| Crate | Role |
+|---|---|
+| `mei-core` | `MEI1` 128-byte aligned cartridge format (CRC32, `mmap`), 2,048-token compact trie with byte fallback, and deterministic dataset generator. |
+| `mei-runtime` | CPU (`little-gemm` `t2`/`q8`, AVX2+FMA Q8 KV attention, chunked prefill GEMM) and Vulkan (`little-vk`) cartridge runtime and chat CLI. |
+| `mei-train` | Zero-Python Rust + `little-vk` looped `t2` QAT trainer (`micro`, `blt-compact`, `100m`, `--blt-chat`, `--loop-bptt`, `--ram-budget-mb`). |
+| `mei-bonsai` | Native Rust + `little-vk` runner and batched distillation benchmark for `Ternary-Bonsai-8B-PQ2_0.gguf` with Vulkan GPU KV cache, GQA prefill/decode/verify kernels, and in-RAM GGUF tensor caching. |
+| `mei-blt` | ~100M Byte Latent Transformer (BLT) with looped `t2` backbone, entropy patcher, O(1) hierarchical memory (L1/L2/L3), and cartridge swapper. |
+| `mei-distill` | Concurrent HTTP distillation and evaluation harness for teacher-generated datasets. |
+| `mei-gguf` | Streaming GGUF metadata and tensor inspector CLI. |
 
 ## Cartridge & training design
 
@@ -50,6 +63,13 @@ Each `.mei` cartridge pairs a compact 2,048-token longest-match trie (`<= 512 Ki
 | `P1–P3` | `18.75M` POC (`dense -> loops -> t2 QAT`) | Loops beat 1-loop baseline; `<= 10%` relative bpb regression on QAT |
 | `P4–P5` | Rust + `little-gemm` runtime + synthetic `212M` RSS | `>= 98%` argmax parity; Windows `PeakWorkingSetSize <= 90 MB` |
 | `P6–P9` | Verified distillation, O(1) context, `212M` trial | Held-out test gains, flat RSS over `100K` tokens, verified consumer VRAM fit |
+
+## Develop
+
+```bash
+cargo check
+cargo test
+```
 
 ## License
 

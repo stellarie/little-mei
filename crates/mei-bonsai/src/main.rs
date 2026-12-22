@@ -197,7 +197,7 @@ fn run_distill_jsonl(
     let mut writer = BufWriter::new(file);
 
     let ws = BatchWorkspace::new(&ctx, &model.cfg, 1)?;
-    let mut kv = KvCache::new(&model.cfg, 1024);
+    let mut kv = KvCache::new(&ctx, &model.cfg, 1024)?;
     let mut emb = vec![0.0f32; model.cfg.d_model];
 
     let seeds = seed_conversations();
@@ -507,7 +507,7 @@ fn run_distill_chat(
     let mut total_turns = 0usize;
 
     for (d_idx, (sys_prompt, user_turns)) in scripts.iter().enumerate() {
-        let mut kv = KvCache::new(&model.cfg, 768);
+        let mut kv = KvCache::new(&ctx, &model.cfg, 768)?;
         let mut pos = 0usize;
         let mut dialogue_turns: Vec<ChatTurn> = Vec::with_capacity(user_turns.len());
 
@@ -717,7 +717,7 @@ fn run_chat(model_path: &Path, vk_repo: &Path, max_new_tokens: usize) -> Result<
     println!("[mei-bonsai] Model loaded in {:.2}s", t_load.elapsed().as_secs_f64());
 
     let ws = BatchWorkspace::new(&ctx, &model.cfg, 1)?;
-    let mut kv = KvCache::new(&model.cfg, 512);
+    let mut kv = KvCache::new(&ctx, &model.cfg, 512)?;
     let mut emb = vec![0.0f32; model.cfg.d_model];
     let mut pos = 0usize;
     let mut total_gen_tokens = 0usize;

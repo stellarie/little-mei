@@ -50,6 +50,8 @@ pub struct GgufStream {
     pub tensors: BTreeMap<String, TensorInfo>,
     pub data_offset: u64,
     file: File,
+    cached_tensors: BTreeMap<String, Vec<u8>>,
+    row_scratch: Vec<u8>,
 }
 
 fn read_u8<R: Read>(r: &mut R) -> io::Result<u8> {
@@ -195,6 +197,8 @@ impl GgufStream {
             tensors,
             data_offset,
             file,
+            cached_tensors: BTreeMap::new(),
+            row_scratch: Vec::new(),
         })
     }
 
@@ -287,6 +291,25 @@ impl GgufStream {
         Ok(out)
     }
 
+    /// Loads a tensor's raw bytes into RAM if its byte size is `<= max_bytes`.
+    /// Returns `Ok(true)` if cached, `Ok(false)` if skipped due to size limit.
+    pub fn cache_tensor(&mut self, name: &str, max_bytes: usize) -> Result<bool, String> {
+        if self.cached_tensors.contains_key(name) {
+            return Ok(true);
+        }
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("missing tensor: {name}"))?;
+        let nbytes = Self::tensor_byte_size(info) as usize;
+        if nbytes > max_bytes {
+            return Ok(false);
+        }
+        let bytes = self.read_tensor_bytes(name)?;
+        self.cached_tensors.insert(name.to_string(), bytes);
+        Ok(true)
+    }
+
     /// Reads a single row of a `TYPE_142` (`PQ2_0`) 2D tensor `[N, K]` (GGUF dims `[K, N]`)
     /// and dequantizes it directly into `out[0..K]`.
     pub fn read_pq2_row_f32(
@@ -298,21 +321,36 @@ impl GgufStream {
         code_map: Pq2CodeMap,
         out: &mut [f32],
     ) -> Result<(), String> {
+        let nb = k / PQ2_BLOCK_ELEMS;
+        let row_bytes = nb * PQ2_BLOCK_BYTES;
+        let row_off = row * row_bytes;
+        if let Some(cached) = self.cached_tensors.get(name) {
+            let end = row_off + row_bytes;
+            if end > cached.len() {
+                return Err(format!(
+                    "cached tensor {name} out of bounds: row={row} end={end} > len={}",
+                    cached.len()
+                ));
+            }
+            dequant_pq2_row(&cached[row_off..end], layout, code_map, &mut out[..k]);
+            return Ok(());
+        }
         let info = self
             .tensors
             .get(name)
             .ok_or_else(|| format!("missing tensor: {name}"))?;
-        let nb = k / PQ2_BLOCK_ELEMS;
-        let row_bytes = nb * PQ2_BLOCK_BYTES;
-        let off = self.data_offset + info.offset + (row * row_bytes) as u64;
-        let mut raw = vec![0u8; row_bytes];
+        let off = self.data_offset + info.offset + row_off as u64;
+        if self.row_scratch.len() < row_bytes {
+            self.row_scratch.resize(row_bytes, 0);
+        }
+        let raw = &mut self.row_scratch[..row_bytes];
         self.file
             .seek(SeekFrom::Start(off))
             .map_err(|e| format!("seek {name}[{row}]: {e}"))?;
         self.file
-            .read_exact(&mut raw)
+            .read_exact(raw)
             .map_err(|e| format!("read {name}[{row}]: {e}"))?;
-        dequant_pq2_row(&raw, layout, code_map, &mut out[..k]);
+        dequant_pq2_row(raw, layout, code_map, &mut out[..k]);
         Ok(())
     }
 
