@@ -722,6 +722,145 @@ def export_mei1_cartridge(model: LittleMeiModel, cfg: dict, trie: CompactTrie, o
 
 
 @torch.no_grad()
+def eval_val_loss_fixed(model, val_batches: list, cfg: dict, device, amp_dtype, q8_embed: bool = False):
+    """Token-weighted CE over a fixed holdout validation set."""
+    model.eval()
+    total_ce_sum = 0.0
+    total_tok_weight = 0.0
+    total_jepa_sum = 0.0
+    total_jepa_weight = 0.0
+    for toks, masks in val_batches:
+        toks = toks.to(device, non_blocking=True)
+        masks = masks.to(device, non_blocking=True)
+        x_in = toks[:, :-1]
+        y_tgt = toks[:, 1:]
+        y_msk = masks[:, 1:]
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+            logits, h = model(x_in, return_hidden=True, q8_embed=q8_embed)
+            ce_per_tok = F.cross_entropy(logits.reshape(-1, cfg["vocab_size"]), y_tgt.reshape(-1), reduction="none")
+            w_flat = y_msk.reshape(-1)
+            total_ce_sum += float((ce_per_tok * w_flat).sum().item())
+            total_tok_weight += float(w_flat.sum().item())
+            if model.enable_jepa and h.size(1) > 2:
+                pred_h = model.jepa_pred(h[:, :-1, :])
+                target_h = h[:, 1:, :].detach()
+                cos_sim = F.cosine_similarity(pred_h.float(), target_h.float(), dim=-1)
+                jepa_msk = y_msk[:, 1:]
+                total_jepa_sum += float(((1.0 - cos_sim) * jepa_msk).sum().item())
+                total_jepa_weight += float(jepa_msk.sum().item())
+    model.train()
+    ce = total_ce_sum / max(total_tok_weight, 1.0)
+    jepa = total_jepa_sum / max(total_jepa_weight, 1.0) if total_jepa_weight > 0.0 else 0.0
+    return ce, jepa
+
+
+class StreamingPackedDataset:
+    """Packs streaming HuggingFace datasets into exact (seq_len,) token & mask tensors."""
+
+    def __init__(self, seq_len: int, stage: str, trie: CompactTrie, replay_ratio: float = 0.1):
+        try:
+            from datasets import load_dataset
+        except ImportError as exc:
+            raise RuntimeError("Please install HuggingFace `datasets`: pip install -q datasets") from exc
+
+        self.seq_len = seq_len
+        self.stage = stage
+        self.trie = trie
+        self.replay_ratio = replay_ratio
+        self._load_dataset = load_dataset
+        self._fw_iter = None
+        self._st_iter = None
+        self._fw_tok_buf = []
+        self._fw_msk_buf = []
+        self._st_tok_buf = []
+        self._st_msk_buf = []
+        self._seq_counter = 0
+
+    def _next_fineweb_seq(self):
+        while len(self._fw_tok_buf) < self.seq_len:
+            if self._fw_iter is None:
+                ds = self._load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
+                self._fw_iter = iter(ds)
+            try:
+                row = next(self._fw_iter)
+            except StopIteration:
+                self._fw_iter = None
+                continue
+            text = (row.get("text") or "").strip()
+            if len(text) < 64:
+                continue
+            ids = self.trie.encode_str(text)
+            self._fw_tok_buf.append(TOK_BOS)
+            self._fw_msk_buf.append(0)
+            self._fw_tok_buf.extend(ids)
+            self._fw_msk_buf.extend([1] * len(ids))
+            self._fw_tok_buf.append(TOK_EOS)
+            self._fw_msk_buf.append(1)
+
+        t = self._fw_tok_buf[:self.seq_len]
+        m = self._fw_msk_buf[:self.seq_len]
+        del self._fw_tok_buf[:self.seq_len]
+        del self._fw_msk_buf[:self.seq_len]
+        return t, m
+
+    def _next_smoltalk_seq(self):
+        while len(self._st_tok_buf) < self.seq_len:
+            if self._st_iter is None:
+                ds = self._load_dataset("HuggingFaceTB/smoltalk", name="all", split="train", streaming=True)
+                self._st_iter = iter(ds)
+            try:
+                row = next(self._st_iter)
+            except StopIteration:
+                self._st_iter = None
+                continue
+            msgs = row.get("messages") or []
+            turns = []
+            pending_u = None
+            has_boilerplate = False
+            for msg in msgs:
+                role = msg.get("role", "")
+                content = (msg.get("content") or "").strip()
+                if "as an ai language model" in content.lower():
+                    has_boilerplate = True
+                    break
+                if role == "user":
+                    pending_u = content
+                elif role == "assistant" and pending_u is not None:
+                    turns.append((pending_u, content))
+                    pending_u = None
+            if has_boilerplate or not turns:
+                continue
+            t_ids, m_ids = encode_turns(self.trie, turns)
+            if not t_ids:
+                continue
+            self._st_tok_buf.extend(t_ids)
+            self._st_msk_buf.extend(m_ids)
+
+        t = self._st_tok_buf[:self.seq_len]
+        m = self._st_msk_buf[:self.seq_len]
+        del self._st_tok_buf[:self.seq_len]
+        del self._st_msk_buf[:self.seq_len]
+        return t, m
+
+    def next_batch(self, batch_size: int, seq_len: int, force_primary: bool = False):
+        assert seq_len == self.seq_len
+        toks_list, msks_list = [], []
+        for _ in range(batch_size):
+            self._seq_counter += 1
+            if self.stage == "pretrain":
+                t, m = self._next_fineweb_seq()
+            else:
+                use_replay = (not force_primary) and (self.replay_ratio > 0.0) and (self._seq_counter % max(1, int(round(1.0 / self.replay_ratio))) == 0)
+                t, m = self._next_fineweb_seq() if use_replay else self._next_smoltalk_seq()
+            toks_list.append(t)
+            msks_list.append(m)
+        return (
+            torch.tensor(toks_list, dtype=torch.long),
+            torch.tensor(msks_list, dtype=torch.float32),
+        )
+
+
+@torch.no_grad()
 def eval_val_loss(model, val_ds: MeisDataset, cfg: dict, batch_size: int, seq_len: int, device, amp_dtype, n_batches: int = 8):
     model.eval()
     rng = np.random.default_rng(1337)
@@ -778,6 +917,7 @@ def scheduled_jepa_lambda(step: int, total_steps: int, peak_lambda: float) -> fl
 
 def main():
     ap = argparse.ArgumentParser(description="Train little-mei Looped t2 QAT + LLM-JEPA on CUDA and export MEI1.")
+    ap.add_argument("--stage", default="legacy", choices=["legacy", "pretrain", "sft"])
     ap.add_argument("--arch", default="212m", choices=list(ARCH_CONFIGS.keys()))
     ap.add_argument("--steps", type=int, default=4000)
     ap.add_argument("--batch-size", type=int, default=8)
@@ -785,10 +925,13 @@ def main():
     ap.add_argument("--seq-len", type=int, default=512)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--lr-resume-warmup", type=int, default=0)
-    ap.add_argument("--jepa-lambda", type=float, default=0.1)
+    ap.add_argument("--jepa-lambda", type=float, default=0.0)
+    ap.add_argument("--replay-ratio", type=float, default=0.1)
+    ap.add_argument("--val-batches", type=int, default=16)
     ap.add_argument("--out", default="chat_212m.mei")
     ap.add_argument("--log-every", type=int, default=200)
     ap.add_argument("--val-every", type=int, default=500)
+    ap.add_argument("--init-ckpt", default="")
     ap.add_argument("--save-ckpt", default="")
     ap.add_argument("--resume", default="")
     ap.add_argument("--ckpt-every", type=int, default=500)
@@ -812,7 +955,7 @@ def main():
     use_bf16 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
     amp_dtype = torch.bfloat16 if use_bf16 else (torch.float16 if torch.cuda.is_available() else torch.float32)
     eff_batch = args.batch_size * args.grad_accum
-    print(f"Arch={args.arch} | Device={device} | AMP={amp_dtype} | RoPE=10000.0 | JEPA={enable_jepa} (peak={args.jepa_lambda})", flush=True)
+    print(f"Stage={args.stage} | Arch={args.arch} | Device={device} | AMP={amp_dtype} | RoPE=10000.0 | JEPA={enable_jepa} (peak={args.jepa_lambda})", flush=True)
     print(f"Steps={args.steps} | Batch={args.batch_size}x{args.grad_accum}={eff_batch} | SeqLen={args.seq_len} | LR={args.lr}", flush=True)
 
     trie = CompactTrie.p0_default()
@@ -820,38 +963,39 @@ def main():
 
     train_meis = work_dir / f"public_chat_v2_bos_train_s{args.seq_len}.meis"
     val_meis = work_dir / f"public_chat_v2_bos_val_s{args.seq_len}.meis"
-    if train_meis.exists() and val_meis.exists():
-        print(f"Reusing existing MEIS shards: {train_meis}, {val_meis}", flush=True)
-    else:
-        print("Downloading ungated public chat datasets...", flush=True)
-        for fname, url in DATASET_URLS.items():
-            download_if_missing(fname, url, data_dir / fname)
+    if args.stage == "legacy":
+        if train_meis.exists() and val_meis.exists():
+            print(f"Reusing existing MEIS shards: {train_meis}, {val_meis}", flush=True)
+        else:
+            print("Downloading ungated public chat datasets...", flush=True)
+            for fname, url in DATASET_URLS.items():
+                download_if_missing(fname, url, data_dir / fname)
 
-        print("Tokenizing with CompactTrie (V=2,048, BOS/EOS, 3x multi-turn upsample) into 95/5 MEIS shards...", flush=True)
-        t_tok = time.time()
-        train_toks, train_masks = [], []
-        val_toks, val_masks = [], []
-        n_conv = 0
-        n_multiturn = 0
-        for idx, turns in enumerate(iter_all_conversations(data_dir)):
-            t, m = encode_turns(trie, turns)
-            if not t:
-                continue
-            n_conv += 1
-            is_multi = len(turns) >= 2
-            if is_multi:
-                n_multiturn += 1
-            if idx % 20 == 0:
-                val_toks.extend(t); val_masks.extend(m)
-            else:
-                reps = 3 if is_multi else 1
-                for _ in range(reps):
-                    train_toks.extend(t); train_masks.extend(m)
-            if n_conv % 50000 == 0:
-                print(f"  tokenized {n_conv} conversations ({n_multiturn} multi-turn, {len(train_toks)/1e6:.2f}M train toks)...", flush=True)
-        tr_seqs = write_meis_shard(train_meis, args.seq_len, train_toks, train_masks)
-        va_seqs = write_meis_shard(val_meis, args.seq_len, val_toks, val_masks)
-        print(f"Tokenized {n_conv} conversations ({n_multiturn} multi-turn, 3x upsampled) in {time.time() - t_tok:.1f}s -> train={tr_seqs} seqs, val={va_seqs} seqs", flush=True)
+            print("Tokenizing with CompactTrie (V=2,048, BOS/EOS, 3x multi-turn upsample) into 95/5 MEIS shards...", flush=True)
+            t_tok = time.time()
+            train_toks, train_masks = [], []
+            val_toks, val_masks = [], []
+            n_conv = 0
+            n_multiturn = 0
+            for idx, turns in enumerate(iter_all_conversations(data_dir)):
+                t, m = encode_turns(trie, turns)
+                if not t:
+                    continue
+                n_conv += 1
+                is_multi = len(turns) >= 2
+                if is_multi:
+                    n_multiturn += 1
+                if idx % 20 == 0:
+                    val_toks.extend(t); val_masks.extend(m)
+                else:
+                    reps = 3 if is_multi else 1
+                    for _ in range(reps):
+                        train_toks.extend(t); train_masks.extend(m)
+                if n_conv % 50000 == 0:
+                    print(f"  tokenized {n_conv} conversations ({n_multiturn} multi-turn, {len(train_toks)/1e6:.2f}M train toks)...", flush=True)
+            tr_seqs = write_meis_shard(train_meis, args.seq_len, train_toks, train_masks)
+            va_seqs = write_meis_shard(val_meis, args.seq_len, val_toks, val_masks)
+            print(f"Tokenized {n_conv} conversations ({n_multiturn} multi-turn, 3x upsampled) in {time.time() - t_tok:.1f}s -> train={tr_seqs} seqs, val={va_seqs} seqs", flush=True)
 
     model = LittleMeiModel(cfg, enable_jepa=enable_jepa).to(device)
     n_params = sum(p.numel() for p in model.parameters())
@@ -864,7 +1008,12 @@ def main():
     best_val_loss = float("inf")
     saved_cursor = None
     ckpt_path = Path(args.save_ckpt) if args.save_ckpt else None
+    init_path = Path(args.init_ckpt) if args.init_ckpt else None
     resume_path = Path(args.resume) if args.resume else None
+    if init_path is not None and init_path.exists() and (resume_path is None or not resume_path.exists()):
+        print(f"Initializing weights from {init_path} (fresh optimizer & schedule) ...", flush=True)
+        state = torch.load(init_path, map_location=device)
+        model.load_state_dict(state["model"], strict=False)
     if resume_path is not None and resume_path.exists():
         print(f"Resuming from {resume_path} ...", flush=True)
         state = torch.load(resume_path, map_location=device)
@@ -877,12 +1026,20 @@ def main():
         saved_cursor = state.get("cursor", None)
         print(f"Resumed at step {start_step} (best_val_loss={best_val_loss:.4f}, cursor={saved_cursor})", flush=True)
 
-    train_ds = MeisDataset(train_meis, seed=args.seed + start_step)
-    if saved_cursor is not None and 0 <= int(saved_cursor) < train_ds.num_seqs:
-        train_ds.cursor = int(saved_cursor)
-    val_ds = MeisDataset(val_meis, seed=1337)
+    if args.stage in ("pretrain", "sft"):
+        print(f"Building streaming dataset (stage={args.stage}, replay={args.replay_ratio}) and carving {args.val_batches} fixed holdout val batches...", flush=True)
+        train_ds = StreamingPackedDataset(args.seq_len, args.stage, trie, replay_ratio=args.replay_ratio)
+        fixed_val_batches = [train_ds.next_batch(args.batch_size, args.seq_len, force_primary=True) for _ in range(args.val_batches)]
+        val_ds = None
+    else:
+        train_ds = MeisDataset(train_meis, seed=args.seed + start_step)
+        if saved_cursor is not None and 0 <= int(saved_cursor) < train_ds.num_seqs:
+            train_ds.cursor = int(saved_cursor)
+        val_ds = MeisDataset(val_meis, seed=1337)
+        val_rng = np.random.default_rng(1337)
+        fixed_val_batches = [val_ds.sample_batch(args.batch_size, args.seq_len, val_rng) for _ in range(args.val_batches)]
 
-    init_val_ce, init_val_jepa = eval_val_loss(model, val_ds, cfg, args.batch_size, args.seq_len, device, amp_dtype, n_batches=8)
+    init_val_ce, init_val_jepa = eval_val_loss_fixed(model, fixed_val_batches, cfg, device, amp_dtype)
     print(f"step {start_step:6d}/{args.steps} | val_loss={init_val_ce:.4f} | val_jepa={init_val_jepa:.4f}", flush=True)
     if init_val_ce < best_val_loss:
         best_val_loss = init_val_ce
@@ -893,10 +1050,10 @@ def main():
     model.train()
     t_start = time.time()
     t_log = t_start
-    warmup = max(1, int(0.05 * args.steps))
+    warmup = max(1, int((0.03 if args.stage == "pretrain" else 0.05) * args.steps))
     total_toks_processed = 0
     toks_per_step = eff_batch * (args.seq_len - 1)
-    q8_start_step = max(start_step + 1, args.steps - 1000)
+    q8_start_step = int(0.85 * args.steps) if args.stage == "sft" else max(start_step + 1, args.steps - 1000)
 
     for step in range(start_step + 1, args.steps + 1):
         if start_step > 0 and args.lr_resume_warmup > 0:
@@ -968,7 +1125,7 @@ def main():
             toks_per_s = (toks_per_step * steps_in_win) / max(dt, 1e-6)
             val_str = ""
             if need_val:
-                val_ce, _ = eval_val_loss(model, val_ds, cfg, args.batch_size, args.seq_len, device, amp_dtype, n_batches=8)
+                val_ce, _ = eval_val_loss_fixed(model, fixed_val_batches, cfg, device, amp_dtype, q8_embed=use_q8_embed)
                 val_str = f" | val_loss={val_ce:.4f}"
                 if val_ce < best_val_loss:
                     best_val_loss = val_ce
@@ -992,7 +1149,7 @@ def main():
                     "optimizer": optimizer.state_dict(),
                     "scaler": scaler.state_dict(),
                     "best_val_loss": best_val_loss,
-                    "cursor": train_ds.cursor,
+                    "cursor": getattr(train_ds, "cursor", None),
                 },
                 ckpt_path,
             )
