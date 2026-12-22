@@ -757,7 +757,14 @@ def eval_val_loss_fixed(model, val_batches: list, cfg: dict, device, amp_dtype, 
 class StreamingPackedDataset:
     """Packs streaming HuggingFace datasets into exact (seq_len,) token & mask tensors."""
 
-    def __init__(self, seq_len: int, stage: str, trie: CompactTrie, replay_ratio: float = 0.1):
+    BANNED_PHRASES = (
+        "as an ai language model",
+        "here's a revised version",
+        "imagine a complex sentence",
+        "<tool_call>",
+    )
+
+    def __init__(self, seq_len: int, stage: str, trie: CompactTrie, data_dir: Path, replay_ratio: float = 0.25):
         try:
             from datasets import load_dataset
         except ImportError as exc:
@@ -766,15 +773,69 @@ class StreamingPackedDataset:
         self.seq_len = seq_len
         self.stage = stage
         self.trie = trie
+        self.data_dir = data_dir
         self.replay_ratio = replay_ratio
         self._load_dataset = load_dataset
         self._fw_iter = None
         self._st_iter = None
+        self._local_convs = []
+        self._local_idx = 0
         self._fw_tok_buf = []
         self._fw_msk_buf = []
         self._st_tok_buf = []
         self._st_msk_buf = []
         self._seq_counter = 0
+        self._sft_mix_counter = 0
+
+        if stage == "sft":
+            for fname in ("databricks-dolly-15k.jsonl", "openassistant_best_replies_train.jsonl"):
+                download_if_missing(fname, DATASET_URLS[fname], data_dir / fname)
+            self._load_local_sft_convs()
+
+    def _is_clean(self, text: str) -> bool:
+        low = text.lower()
+        return not any(p in low for p in self.BANNED_PHRASES)
+
+    def _load_local_sft_convs(self):
+        convs = []
+        p = self.data_dir / "databricks-dolly-15k.jsonl"
+        if p.exists():
+            with p.open("r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    obj = json.loads(line)
+                    inst = obj.get("instruction", "").strip()
+                    ctx = obj.get("context", "").strip()
+                    resp = obj.get("response", "").strip()
+                    user = f"{inst}\n\n{ctx}" if ctx else inst
+                    if user and resp and self._is_clean(resp):
+                        convs.append([(user, resp)])
+        p = self.data_dir / "openassistant_best_replies_train.jsonl"
+        if p.exists():
+            with p.open("r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    text = json.loads(line).get("text", "")
+                    turns = []
+                    ok = True
+                    for chunk in text.split("### Human:"):
+                        if "### Assistant:" in chunk:
+                            u, a = chunk.split("### Assistant:", 1)
+                            u, a = u.strip(), a.strip()
+                            if not self._is_clean(a):
+                                ok = False
+                                break
+                            if u and a:
+                                turns.append((u, a))
+                    if ok and turns:
+                        convs.append(turns)
+        rng = np.random.default_rng(20261222)
+        if convs:
+            order = rng.permutation(len(convs))
+            self._local_convs = [convs[i] for i in order]
+        print(f"  [sft-mix] loaded {len(self._local_convs)} clean Dolly+OpenAssistant conversations", flush=True)
 
     def _next_fineweb_seq(self):
         while len(self._fw_tok_buf) < self.seq_len:
@@ -805,31 +866,36 @@ class StreamingPackedDataset:
 
     def _next_smoltalk_seq(self):
         while len(self._st_tok_buf) < self.seq_len:
-            if self._st_iter is None:
-                ds = self._load_dataset("HuggingFaceTB/smoltalk", name="all", split="train", streaming=True)
-                self._st_iter = iter(ds)
-            try:
-                row = next(self._st_iter)
-            except StopIteration:
-                self._st_iter = None
-                continue
-            msgs = row.get("messages") or []
-            turns = []
-            pending_u = None
-            has_boilerplate = False
-            for msg in msgs:
-                role = msg.get("role", "")
-                content = (msg.get("content") or "").strip()
-                if "as an ai language model" in content.lower():
-                    has_boilerplate = True
-                    break
-                if role == "user":
-                    pending_u = content
-                elif role == "assistant" and pending_u is not None:
-                    turns.append((pending_u, content))
-                    pending_u = None
-            if has_boilerplate or not turns:
-                continue
+            self._sft_mix_counter += 1
+            if self._local_convs and (self._sft_mix_counter % 2 == 0):
+                turns = self._local_convs[self._local_idx % len(self._local_convs)]
+                self._local_idx += 1
+            else:
+                if self._st_iter is None:
+                    ds = self._load_dataset("HuggingFaceTB/smoltalk", name="everyday-conversations", split="train", streaming=True)
+                    self._st_iter = iter(ds)
+                try:
+                    row = next(self._st_iter)
+                except StopIteration:
+                    self._st_iter = None
+                    continue
+                msgs = row.get("messages") or []
+                turns = []
+                pending_u = None
+                has_boilerplate = False
+                for msg in msgs:
+                    role = msg.get("role", "")
+                    content = (msg.get("content") or "").strip()
+                    if not self._is_clean(content):
+                        has_boilerplate = True
+                        break
+                    if role == "user":
+                        pending_u = content
+                    elif role == "assistant" and pending_u is not None:
+                        turns.append((pending_u, content))
+                        pending_u = None
+                if has_boilerplate or not turns:
+                    continue
             t_ids, m_ids = encode_turns(self.trie, turns)
             if not t_ids:
                 continue
@@ -1028,7 +1094,7 @@ def main():
 
     if args.stage in ("pretrain", "sft"):
         print(f"Building streaming dataset (stage={args.stage}, replay={args.replay_ratio}) and carving {args.val_batches} fixed holdout val batches...", flush=True)
-        train_ds = StreamingPackedDataset(args.seq_len, args.stage, trie, replay_ratio=args.replay_ratio)
+        train_ds = StreamingPackedDataset(args.seq_len, args.stage, trie, data_dir=data_dir, replay_ratio=args.replay_ratio)
         fixed_val_batches = [train_ds.next_batch(args.batch_size, args.seq_len, force_primary=True) for _ in range(args.val_batches)]
         val_ds = None
     else:
@@ -1050,7 +1116,8 @@ def main():
     model.train()
     t_start = time.time()
     t_log = t_start
-    warmup = max(1, int((0.03 if args.stage == "pretrain" else 0.05) * args.steps))
+    warmup = 150 if args.stage == "sft" else max(1, int((0.03 if args.stage == "pretrain" else 0.05) * args.steps))
+    warmup = min(warmup, max(1, args.steps // 5))
     total_toks_processed = 0
     toks_per_step = eff_batch * (args.seq_len - 1)
     q8_start_step = int(0.85 * args.steps) if args.stage == "sft" else max(start_step + 1, args.steps - 1000)
@@ -1090,7 +1157,7 @@ def main():
             x_in = toks[:, :-1]
             y_tgt = toks[:, 1:]
             y_msk = masks[:, 1:]
-            ce_w = torch.where(y_tgt == TOK_END, y_msk * 1.5, y_msk)
+            ce_w = torch.where(y_tgt == TOK_END, y_msk * 2.0, y_msk)
 
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
                 logits, h = model(x_in, return_hidden=True, q8_embed=use_q8_embed)
