@@ -759,6 +759,11 @@ class StreamingPackedDataset:
 
     BANNED_PHRASES = (
         "as an ai language model",
+        "language model",
+        "personal preferences",
+        "personal experiences",
+        "ai assistant",
+        "don't have programming experience",
         "here's a revised version",
         "imagine a complex sentence",
         "<tool_call>",
@@ -831,11 +836,81 @@ class StreamingPackedDataset:
                                 turns.append((u, a))
                     if ok and turns:
                         convs.append(turns)
+        convs.extend(self._build_synthetic_recall_convs(800))
         rng = np.random.default_rng(20261222)
         if convs:
             order = rng.permutation(len(convs))
             self._local_convs = [convs[i] for i in order]
-        print(f"  [sft-mix] loaded {len(self._local_convs)} clean Dolly+OpenAssistant conversations", flush=True)
+        print(f"  [sft-mix] loaded {len(self._local_convs)} clean Dolly+OpenAssistant+Recall conversations", flush=True)
+
+    def _build_synthetic_recall_convs(self, n_convs: int = 800):
+        rng = np.random.default_rng(20261223)
+        names = [
+            "Alice", "Bruno", "Chloe", "Devon", "Elena", "Felix", "Grace", "Hana",
+            "Ivan", "Juno", "Kenji", "Luna", "Marco", "Nadia", "Omar", "Priya",
+            "Quinn", "Rina", "Soren", "Tessa", "Uma", "Victor", "Wendy", "Xavier",
+            "Yuki", "Zara", "Liam", "Maya", "Noah", "Sora", "Kira", "Theo",
+        ]
+        projects = [
+            ("kestrel-db", "a lightweight embedded key-value store", "Rust"),
+            ("photon-ui", "a fast desktop UI toolkit", "TypeScript"),
+            ("velox-sim", "a physics particle simulator", "C++"),
+            ("aurora-audio", "a low-latency synth engine", "Rust"),
+            ("meridian-gis", "an offline vector map renderer", "Go"),
+            ("nebula-pack", "a binary archive compressor", "C"),
+            ("solstice-lang", "a tiny bytecode scripting language", "Rust"),
+            ("cobalt-net", "an async HTTP/3 proxy", "Go"),
+            ("prism-img", "a batch image converter", "Python"),
+            ("quartz-sched", "a deterministic task scheduler", "Rust"),
+            ("lumen-ray", "a CPU path tracer", "C++"),
+            ("harbor-sync", "a local-first file sync daemon", "Go"),
+        ]
+        geo_facts = [
+            ("France", "Paris", "the Seine"),
+            ("Egypt", "Cairo", "the Nile"),
+            ("England", "London", "the Thames"),
+            ("Italy", "Rome", "the Tiber"),
+            ("Austria", "Vienna", "the Danube"),
+            ("Germany", "Berlin", "the Spree"),
+            ("Japan", "Tokyo", "the Sumida"),
+            ("Czechia", "Prague", "the Vltava"),
+            ("Portugal", "Lisbon", "the Tagus"),
+            ("Hungary", "Budapest", "the Danube"),
+            ("Poland", "Warsaw", "the Vistula"),
+            ("Ireland", "Dublin", "the Liffey"),
+        ]
+        cs_qa = [
+            ("What is a hash map?", "A hash map is a data structure that maps keys to values using a hash function, providing O(1) average-time lookup, insertion, and deletion."),
+            ("What is a binary search tree?", "A binary search tree is a node-based tree where each node's left subtree holds smaller keys and its right subtree holds larger keys, enabling O(log n) average search."),
+            ("What is a ring buffer?", "A ring buffer is a fixed-size circular queue that overwrites or blocks at wraparound, ideal for streaming data without heap allocations."),
+            ("What is memory mapping (mmap)?", "Memory mapping maps a file directly into a process's virtual address space so the OS pages data in on demand without extra copies."),
+            ("What is a mutex?", "A mutex is a synchronization primitive that ensures only one thread accesses a shared resource at a time to prevent data races."),
+            ("What is the difference between a stack and a queue?", "A stack is last-in, first-out (LIFO), while a queue is first-in, first-out (FIFO)."),
+        ]
+        tips_qa = [
+            ("Give me a short tip for learning Rust.", "Start by reading the compiler's borrow-checker errors carefully—they usually tell you the exact lifetime or ownership fix needed."),
+            ("Give me a short tip for writing faster Rust code.", "Avoid unnecessary heap allocations in hot loops by reusing buffers and passing slices (&[T]) instead of cloning Vecs."),
+            ("Give me a short tip for debugging C++.", "Compile with AddressSanitizer (-fsanitize=address,undefined) early to catch out-of-bounds accesses and use-after-free bugs immediately."),
+            ("Give me a short tip for writing clean Python.", "Use type hints, keep functions small and single-purpose, and prefer list comprehensions or generators over deeply nested loops."),
+            ("Give me a short tip for learning Go.", "Embrace small interfaces, handle every error explicitly, and use channels only when coordinating ownership between goroutines."),
+        ]
+        convs = []
+        for _ in range(n_convs):
+            name = str(names[rng.integers(0, len(names))])
+            proj, desc, lang = projects[int(rng.integers(0, len(projects)))]
+            country, capital, river = geo_facts[int(rng.integers(0, len(geo_facts)))]
+            cs_q, cs_a = cs_qa[int(rng.integers(0, len(cs_qa)))]
+            tip_q, tip_a = tips_qa[int(rng.integers(0, len(tips_qa)))]
+            turns = [
+                (f"Hi! I'm {name}, and I'm building {proj}, {desc} in {lang}.", f"Hi {name}! {proj} sounds like a great {lang} project. How can I help you with it today?"),
+                (cs_q, cs_a),
+                (f"Quick geography question: what is the capital of {country} and what river runs through it?", f"The capital of {country} is {capital}, and {river} flows through it."),
+                (tip_q, tip_a),
+                ("Wait, do you remember my name and what project I'm working on?", f"Yes! Your name is {name}, and you're working on {proj} ({desc}) in {lang}."),
+                ("Can you briefly summarize what we talked about, then say goodbye?", f"Sure, {name}! We introduced your {lang} project {proj}, reviewed {cs_q.lower().rstrip('?')}, noted that {capital} ({river}) is the capital of {country}, and shared a quick coding tip. Good luck with {proj}, and goodbye!"),
+            ]
+            convs.append(turns)
+        return convs
 
     def _next_fineweb_seq(self):
         while len(self._fw_tok_buf) < self.seq_len:
