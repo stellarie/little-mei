@@ -169,9 +169,21 @@ pub struct MeiModel<'a> {
 }
 
 impl<'a> MeiModel<'a> {
-    /// Parses a `MEI1` byte slice (e.g. from `MmapFile`) into zero-copy weight views.
+    /// Parses a `MEI1` byte slice (e.g. from `MmapFile`) into zero-copy weight views,
+    /// validating all section CRC32 checksums.
     pub fn from_cartridge_bytes(data: &'a [u8]) -> Result<Self, String> {
         let cart = MeiCartridgeRef::parse(data).map_err(|e| e.to_string())?;
+        Self::from_cartridge(cart)
+    }
+
+    /// Parses a `MEI1` byte slice into zero-copy weight views without re-verifying
+    /// section CRC32 checksums (for fast per-turn / post-swap re-map).
+    pub fn from_cartridge_bytes_unchecked(data: &'a [u8]) -> Result<Self, String> {
+        let cart = MeiCartridgeRef::parse_unchecked(data).map_err(|e| e.to_string())?;
+        Self::from_cartridge(cart)
+    }
+
+    fn from_cartridge(cart: MeiCartridgeRef<'a>) -> Result<Self, String> {
         let cfg = *cart.config();
         let d = cfg.d_model as usize;
         let f = cfg.d_ff as usize;

@@ -107,6 +107,10 @@ mod tests {
         assert_eq!(evaluate_math_expr("solve: 3x + 7 = 22").unwrap(), "x = 5");
         assert_eq!(evaluate_math_expr("solve: -2x - 4 = 10").unwrap(), "x = -7");
         assert_eq!(evaluate_math_expr("solve: 4x - 5 = 23").unwrap(), "x = 7");
+        assert_eq!(evaluate_math_expr("Calculate 36 * 15.").unwrap(), "540");
+        assert_eq!(evaluate_math_expr("Compute (18 + 22) * 4.").unwrap(), "160");
+        assert_eq!(evaluate_math_expr("Solve 6x - 9 = 33").unwrap(), "x = 7");
+        assert_eq!(evaluate_math_expr("(7x + 11 = 60").unwrap(), "x = 7");
 
         // Create two synthetic 4M cartridges (chat.mei and math.mei) and test live zero-overlap mmap swap
         let cfg = compact_4m_config();

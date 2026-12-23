@@ -21,19 +21,37 @@ use crate::model::MeiModel;
 
 /// Evaluates a deterministic arithmetic expression or linear equation (`solve: ax + b = c`).
 pub fn evaluate_math_expr(raw: &str) -> Result<String, String> {
-    let s = raw.trim();
-    let s = s
-        .strip_prefix("solve:")
-        .or_else(|| s.strip_prefix("solve "))
-        .or_else(|| s.strip_prefix("compute "))
-        .or_else(|| s.strip_prefix("evaluate:"))
-        .or_else(|| s.strip_prefix("calculate "))
-        .unwrap_or(s)
-        .trim()
-        .trim_end_matches(['.', '?', '!'])
-        .trim();
+    let mut s = raw.trim();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let mut stripped = false;
+        for prefix in [
+            "solve:",
+            "solve ",
+            "compute:",
+            "compute ",
+            "evaluate:",
+            "evaluate ",
+            "calculate:",
+            "calculate ",
+            "what is ",
+        ] {
+            if lower.starts_with(prefix) {
+                s = s[prefix.len()..].trim();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    let mut s = s.trim_end_matches(['.', '?', '!']).trim();
 
     if s.contains('=') && s.contains('x') {
+        if s.starts_with('(') && !s.contains(')') {
+            s = s.trim_start_matches('(').trim();
+        }
         return solve_linear_x(s);
     }
 
@@ -468,7 +486,7 @@ impl ChatSession {
             }
             TOK_CALL_CODE => {
                 if let Some(cpath) = self.code_path.clone() {
-                    let ans = self.run_specialist_zero_overlap(&cpath, payload, 64)?;
+                    let ans = self.run_specialist_zero_overlap(&cpath, payload, 160)?;
                     Ok((TOK_RESULT_CODE, ans))
                 } else {
                     Ok((TOK_RESULT_CODE, "ok".to_string()))
@@ -499,8 +517,8 @@ impl ChatSession {
         let mut generated = 0usize;
         let mut swaps = 0usize;
         let mut prefill_ms = 0.0f64;
+        let mut decode_secs = 0.0f64;
         let mut first_prefill = true;
-        let t_decode = Instant::now();
 
         loop {
             if self.chat_mmap.is_none() {
@@ -512,7 +530,7 @@ impl ChatSession {
 
             let pending_call: Option<(u16, String)> = {
                 let mmap = self.chat_mmap.as_ref().unwrap();
-                let model = MeiModel::from_cartridge_bytes(mmap.as_slice())?;
+                let model = MeiModel::from_cartridge_bytes_unchecked(mmap.as_slice())?;
                 let mut rt = CpuRuntime::from_parts(
                     &model,
                     self.kv.take().expect("kv missing"),
@@ -528,6 +546,7 @@ impl ChatSession {
                     first_prefill = false;
                 }
 
+                let t_dec = Instant::now();
                 let mut cur_tok = sample_token(
                     rt.last_logits(),
                     &out_tokens,
@@ -585,6 +604,8 @@ impl ChatSession {
                     );
                 }
 
+                decode_secs += t_dec.elapsed().as_secs_f64();
+
                 if call_req.is_none() {
                     // Feed TOK_END into KV cache so the next turn sees exact `<|assistant|>...<|end|><|user|>` alignment
                     rt.decode_step(&[TOK_END as u32], &mut next);
@@ -608,13 +629,18 @@ impl ChatSession {
                 inject_u16.push(TOK_END);
                 out_tokens.extend_from_slice(&inject_u16);
 
+                // For a real code specialist result, stop the turn right after emitting
+                // `<|result:code|>...<|end|>` so chat doesn't waste tokens re-copying the code.
+                if res_tok == TOK_RESULT_CODE && ans != "ok" {
+                    break;
+                }
+
                 pending_prefill = inject_u16.iter().map(|&t| t as u32).collect();
                 continue;
             }
             break;
         }
 
-        let decode_secs = t_decode.elapsed().as_secs_f64();
         let decode_tok_per_sec = if generated > 0 {
             generated as f64 / decode_secs.max(1e-6)
         } else {
@@ -756,7 +782,7 @@ pub fn run_chat_cli(args: &[String]) -> Result<(), String> {
 
     let (d_model, d_ff, n_prelude, n_core, n_coda, default_loops) = {
         let mmap = session.chat_mmap.as_ref().unwrap();
-        let model = MeiModel::from_cartridge_bytes(mmap.as_slice())?;
+        let model = MeiModel::from_cartridge_bytes_unchecked(mmap.as_slice())?;
         (
             model.config.d_model,
             model.config.d_ff,

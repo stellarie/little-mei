@@ -347,6 +347,16 @@ impl<'a> MeiCartridgeRef<'a> {
     /// Parses a `MEI1` buffer and validates header CRC32, 128-byte alignment, bounds,
     /// and every section's CRC32 checksum.
     pub fn parse(data: &'a [u8]) -> Result<Self, MeiError> {
+        Self::parse_inner(data, true)
+    }
+
+    /// Parses a `MEI1` buffer validating header, 128-byte alignment, and bounds,
+    /// but skipping per-section CRC32 verification (for fast re-map of already-verified cartridges).
+    pub fn parse_unchecked(data: &'a [u8]) -> Result<Self, MeiError> {
+        Self::parse_inner(data, false)
+    }
+
+    fn parse_inner(data: &'a [u8], verify_section_crc: bool) -> Result<Self, MeiError> {
         let header = MeiHeader::from_bytes(data)?;
         let table_bytes = (header.section_count as usize)
             .checked_mul(SECTION_ENTRY_SIZE)
@@ -393,14 +403,16 @@ impl<'a> MeiCartridgeRef<'a> {
                 });
             }
 
-            let payload = &data[entry.offset as usize..end as usize];
-            let actual_crc = crc32(payload);
-            if actual_crc != entry.checksum_crc32 {
-                return Err(MeiError::SectionChecksumMismatch {
-                    section_id: entry.section_id,
-                    expected: entry.checksum_crc32,
-                    actual: actual_crc,
-                });
+            if verify_section_crc {
+                let payload = &data[entry.offset as usize..end as usize];
+                let actual_crc = crc32(payload);
+                if actual_crc != entry.checksum_crc32 {
+                    return Err(MeiError::SectionChecksumMismatch {
+                        section_id: entry.section_id,
+                        expected: entry.checksum_crc32,
+                        actual: actual_crc,
+                    });
+                }
             }
             entries.push(entry);
         }
