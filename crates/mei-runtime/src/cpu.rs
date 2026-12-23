@@ -335,6 +335,26 @@ impl<'a> CpuRuntime<'a> {
         }
     }
 
+    pub fn from_parts(
+        model: &'a MeiModel<'a>,
+        kv: KvCache,
+        scratch: CpuScratch,
+        loops: usize,
+        max_threads: i32,
+    ) -> Self {
+        Self {
+            model,
+            kv,
+            scratch,
+            loops,
+            max_threads,
+        }
+    }
+
+    pub fn into_parts(self) -> (KvCache, CpuScratch, usize, i32) {
+        (self.kv, self.scratch, self.loops, self.max_threads)
+    }
+
     fn run_layer(&mut self, layer: &LayerWeights<'a>, eff_idx: usize, batch: usize) {
         let d = self.scratch.d;
         let f = self.scratch.f;

@@ -15,8 +15,8 @@ use mei_core::trie::{
     TOK_ERROR_MATH, TOK_RESULT_CODE, TOK_RESULT_MATH, TOK_USER,
 };
 
-use crate::cpu::CpuRuntime;
-use crate::mem::{open_mmap, self_rss};
+use crate::cpu::{CpuRuntime, CpuScratch, KvCache};
+use crate::mem::{open_mmap, self_rss, MmapFile};
 use crate::model::MeiModel;
 
 /// Evaluates a deterministic arithmetic expression or linear equation (`solve: ax + b = c`).
@@ -39,6 +39,31 @@ pub fn evaluate_math_expr(raw: &str) -> Result<String, String> {
 
     let val = eval_arith(s)?;
     Ok(format_number(val))
+}
+
+/// Cleans a specialist cartridge's emitted text into a candidate symbolic math expression.
+pub fn clean_specialist_math_output(raw: &str) -> String {
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .trim_matches(|c| c == '`' || c == '"' || c == '\'')
+        .trim();
+    let lower = first_line.to_ascii_lowercase();
+    for prefix in [
+        "expression:",
+        "expr:",
+        "formula:",
+        "equation:",
+        "answer:",
+        "result:",
+    ] {
+        if lower.starts_with(prefix) {
+            return first_line[prefix.len()..].trim().to_string();
+        }
+    }
+    first_line.to_string()
 }
 
 fn format_number(v: f64) -> String {
@@ -324,60 +349,116 @@ pub fn sample_token(
     probs[0].0
 }
 
-/// Stateful multi-turn chat session with live `<|call:name|>` cartridge swapping.
-pub struct ChatSession<'a> {
-    pub rt: CpuRuntime<'a>,
+/// Stateful multi-turn chat session with zero-overlap `<|call:name|>` cartridge swapping.
+///
+/// Owns `chat_mmap` so it can be unmapped BEFORE mapping a specialist cartridge (`math.mei`
+/// or `code.mei`) and re-mapped AFTER the specialist is dropped, keeping PeakWorkingSetSize
+/// under 90 MiB while preserving the conversation's `KvCache` across swaps.
+pub struct ChatSession {
+    pub chat_path: PathBuf,
+    chat_mmap: Option<MmapFile>,
+    kv: Option<KvCache>,
+    scratch: Option<CpuScratch>,
+    loops: usize,
+    max_threads: i32,
     pub trie: CompactTrie,
     pub math_path: Option<PathBuf>,
+    pub code_path: Option<PathBuf>,
     pub sampling: SamplingConfig,
     pub rng_state: u64,
 }
 
-impl<'a> ChatSession<'a> {
+impl ChatSession {
     pub fn new(
-        model: &'a MeiModel<'a>,
-        cartridge_bytes: &[u8],
+        chat_path: PathBuf,
         math_path: Option<PathBuf>,
     ) -> Result<Self, String> {
-        Self::with_sampling(model, cartridge_bytes, math_path, SamplingConfig::default())
+        Self::with_sampling(chat_path, math_path, None, SamplingConfig::default())
     }
 
     pub fn with_sampling(
-        model: &'a MeiModel<'a>,
-        cartridge_bytes: &[u8],
+        chat_path: PathBuf,
         math_path: Option<PathBuf>,
+        code_path: Option<PathBuf>,
         sampling: SamplingConfig,
     ) -> Result<Self, String> {
-        let trie = MeiCartridgeRef::parse(cartridge_bytes)
+        let mmap = open_mmap(&chat_path)
+            .map_err(|e| format!("mmap {}: {e}", chat_path.display()))?;
+        let model = MeiModel::from_cartridge_bytes(mmap.as_slice())?;
+        let trie = MeiCartridgeRef::parse(mmap.as_slice())
             .ok()
             .and_then(|c| c.section(SectionId::Trie))
             .and_then(|b| CompactTrie::from_bytes(b).ok())
             .unwrap_or_else(CompactTrie::p0_default);
         let loops = model.config.default_loops.max(1) as usize;
-        let rt = CpuRuntime::new(model, 1, loops);
+        let rt = CpuRuntime::new(&model, 1, loops);
+        let (kv, scratch, loops, max_threads) = rt.into_parts();
         let rng_state = sampling.seed;
         Ok(Self {
-            rt,
+            chat_path,
+            chat_mmap: Some(mmap),
+            kv: Some(kv),
+            scratch: Some(scratch),
+            loops,
+            max_threads,
             trie,
             math_path,
+            code_path,
             sampling,
             rng_state,
         })
     }
 
+    /// Zero-overlap swap: unmaps `chat.mei`, runs the specialist cartridge, drops it,
+    /// and re-maps `chat.mei` before returning.
+    fn run_specialist_zero_overlap(
+        &mut self,
+        specialist_path: &Path,
+        payload: &str,
+        max_tokens: usize,
+    ) -> Result<String, String> {
+        // 1. Drop/unmap chat.mei BEFORE mapping the specialist cartridge.
+        self.chat_mmap = None;
+
+        // 2. Run specialist cartridge (maps, decodes, and unmaps before returning).
+        let res = run_specialist_cartridge(specialist_path, payload, max_tokens);
+
+        // 3. Re-map chat.mei BEFORE resuming synthesis.
+        self.chat_mmap = Some(
+            open_mmap(&self.chat_path)
+                .map_err(|e| format!("re-mmap {}: {e}", self.chat_path.display()))?,
+        );
+
+        res
+    }
+
     /// Dispatches a `<|call:math|>` or `<|call:code|>` specialist call.
-    /// If `math_path` is set, `mmap`-swaps in `math.mei`, decodes the answer, and unmaps it.
-    /// Otherwise falls back to the deterministic Rust math evaluator.
+    ///
+    /// For `math` (two-tier symbolic pipeline):
+    /// 1. Try `evaluate_math_expr(payload)` directly (instant, 0 swap overhead, 100% exact).
+    /// 2. If that fails (e.g. a natural-language word problem) and `math_path` is set,
+    ///    zero-overlap swap to `math.mei` to translate the word problem into a symbolic
+    ///    expression, then pass the cleaned expression through `evaluate_math_expr`.
     pub fn handle_specialist_call(
-        &self,
+        &mut self,
         call_tok: u16,
         payload: &str,
     ) -> Result<(u16, String), String> {
         match call_tok {
             TOK_CALL_MATH => {
-                if let Some(ref mpath) = self.math_path {
-                    let ans = run_specialist_cartridge(mpath, payload, 32)?;
-                    Ok((TOK_RESULT_MATH, ans))
+                if let Ok(exact) = evaluate_math_expr(payload) {
+                    return Ok((TOK_RESULT_MATH, exact));
+                }
+                if let Some(mpath) = self.math_path.clone() {
+                    let raw = self.run_specialist_zero_overlap(&mpath, payload, 32)?;
+                    let cleaned = clean_specialist_math_output(&raw);
+                    if let Ok(exact) = evaluate_math_expr(&cleaned) {
+                        Ok((TOK_RESULT_MATH, exact))
+                    } else if !cleaned.is_empty() {
+                        Ok((TOK_RESULT_MATH, cleaned))
+                    } else {
+                        Ok((TOK_RESULT_MATH, raw))
+                    }
                 } else {
                     match evaluate_math_expr(payload) {
                         Ok(ans) => Ok((TOK_RESULT_MATH, ans)),
@@ -385,7 +466,14 @@ impl<'a> ChatSession<'a> {
                     }
                 }
             }
-            TOK_CALL_CODE => Ok((TOK_RESULT_CODE, "ok".to_string())),
+            TOK_CALL_CODE => {
+                if let Some(cpath) = self.code_path.clone() {
+                    let ans = self.run_specialist_zero_overlap(&cpath, payload, 64)?;
+                    Ok((TOK_RESULT_CODE, ans))
+                } else {
+                    Ok((TOK_RESULT_CODE, "ok".to_string()))
+                }
+            }
             _ => Ok((TOK_ERROR_MATH, "unsupported specialist".to_string())),
         }
     }
@@ -396,8 +484,9 @@ impl<'a> ChatSession<'a> {
     pub fn run_turn(&mut self, user_input: &str, max_tokens: usize) -> Result<ChatTurnResult, String> {
         let t0 = Instant::now();
 
+        let is_first = self.kv.as_ref().map(|k| k.pos[0] == 0).unwrap_or(true);
         let mut prompt_u16 = Vec::with_capacity(user_input.len() + 5);
-        if self.rt.kv.pos[0] == 0 {
+        if is_first {
             prompt_u16.push(TOK_BOS);
         }
         prompt_u16.push(TOK_USER);
@@ -405,57 +494,111 @@ impl<'a> ChatSession<'a> {
         prompt_u16.push(TOK_END);
         prompt_u16.push(TOK_ASSISTANT);
 
-        let prompt_u32: Vec<u32> = prompt_u16.iter().map(|&t| t as u32).collect();
-        let t_prefill = Instant::now();
-        let _ = self.rt.prefill(&prompt_u32);
-        let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+        let mut pending_prefill: Vec<u32> = prompt_u16.iter().map(|&t| t as u32).collect();
         let mut out_tokens: Vec<u16> = Vec::new();
-        let mut cur_tok = sample_token(
-            self.rt.last_logits(),
-            &out_tokens,
-            &self.sampling,
-            &mut self.rng_state,
-        );
-
         let mut generated = 0usize;
         let mut swaps = 0usize;
-        let mut next = [0u32; 1];
+        let mut prefill_ms = 0.0f64;
+        let mut first_prefill = true;
         let t_decode = Instant::now();
 
-        while generated < max_tokens {
-            if cur_tok == TOK_END || cur_tok == TOK_EOS {
-                break;
+        loop {
+            if self.chat_mmap.is_none() {
+                self.chat_mmap = Some(
+                    open_mmap(&self.chat_path)
+                        .map_err(|e| format!("mmap {}: {e}", self.chat_path.display()))?,
+                );
             }
 
-            if cur_tok == TOK_CALL_MATH || cur_tok == TOK_CALL_CODE {
-                let call_tok = cur_tok;
-                out_tokens.push(call_tok);
-                generated += 1;
+            let pending_call: Option<(u16, String)> = {
+                let mmap = self.chat_mmap.as_ref().unwrap();
+                let model = MeiModel::from_cartridge_bytes(mmap.as_slice())?;
+                let mut rt = CpuRuntime::from_parts(
+                    &model,
+                    self.kv.take().expect("kv missing"),
+                    self.scratch.take().expect("scratch missing"),
+                    self.loops,
+                    self.max_threads,
+                );
 
-                // Collect call payload until TOK_END (capped at 64 tokens or remaining max_tokens)
-                let mut payload_toks = Vec::new();
-                for _ in 0..64 {
-                    if generated >= max_tokens {
+                let t_p = Instant::now();
+                let _ = rt.prefill(&pending_prefill);
+                if first_prefill {
+                    prefill_ms = t_p.elapsed().as_secs_f64() * 1000.0;
+                    first_prefill = false;
+                }
+
+                let mut cur_tok = sample_token(
+                    rt.last_logits(),
+                    &out_tokens,
+                    &self.sampling,
+                    &mut self.rng_state,
+                );
+                let mut next = [0u32; 1];
+                let mut call_req = None;
+
+                while generated < max_tokens {
+                    if cur_tok == TOK_END || cur_tok == TOK_EOS {
                         break;
                     }
-                    self.rt.decode_step(&[cur_tok as u32], &mut next);
+
+                    if cur_tok == TOK_CALL_MATH || cur_tok == TOK_CALL_CODE {
+                        let call_tok = cur_tok;
+                        out_tokens.push(call_tok);
+                        generated += 1;
+
+                        // Collect call payload until TOK_END (capped at 64 tokens or remaining max_tokens)
+                        let mut payload_toks = Vec::new();
+                        for _ in 0..64 {
+                            if generated >= max_tokens {
+                                break;
+                            }
+                            rt.decode_step(&[cur_tok as u32], &mut next);
+                            cur_tok = sample_token(
+                                rt.last_logits(),
+                                &out_tokens,
+                                &self.sampling,
+                                &mut self.rng_state,
+                            );
+                            generated += 1;
+                            if cur_tok == TOK_END || cur_tok == TOK_EOS {
+                                out_tokens.push(cur_tok);
+                                break;
+                            }
+                            payload_toks.push(cur_tok);
+                            out_tokens.push(cur_tok);
+                        }
+
+                        let payload_str = self.trie.decode_to_string(&payload_toks);
+                        call_req = Some((call_tok, payload_str));
+                        break;
+                    }
+
+                    out_tokens.push(cur_tok);
+                    generated += 1;
+                    rt.decode_step(&[cur_tok as u32], &mut next);
                     cur_tok = sample_token(
-                        self.rt.last_logits(),
+                        rt.last_logits(),
                         &out_tokens,
                         &self.sampling,
                         &mut self.rng_state,
                     );
-                    generated += 1;
-                    if cur_tok == TOK_END || cur_tok == TOK_EOS {
-                        out_tokens.push(cur_tok);
-                        break;
-                    }
-                    payload_toks.push(cur_tok);
-                    out_tokens.push(cur_tok);
                 }
 
-                // Pause chat.mei, swap in specialist (or deterministic handler), inject result
-                let payload_str = self.trie.decode_to_string(&payload_toks);
+                if call_req.is_none() {
+                    // Feed TOK_END into KV cache so the next turn sees exact `<|assistant|>...<|end|><|user|>` alignment
+                    rt.decode_step(&[TOK_END as u32], &mut next);
+                }
+
+                let (kv, scratch, loops, max_threads) = rt.into_parts();
+                self.kv = Some(kv);
+                self.scratch = Some(scratch);
+                self.loops = loops;
+                self.max_threads = max_threads;
+                call_req
+            };
+
+            if let Some((call_tok, payload_str)) = pending_call {
                 let (res_tok, ans) = self.handle_specialist_call(call_tok, &payload_str)?;
                 swaps += 1;
 
@@ -465,26 +608,10 @@ impl<'a> ChatSession<'a> {
                 inject_u16.push(TOK_END);
                 out_tokens.extend_from_slice(&inject_u16);
 
-                let inject_u32: Vec<u32> = inject_u16.iter().map(|&t| t as u32).collect();
-                let _ = self.rt.prefill(&inject_u32);
-                cur_tok = sample_token(
-                    self.rt.last_logits(),
-                    &out_tokens,
-                    &self.sampling,
-                    &mut self.rng_state,
-                );
+                pending_prefill = inject_u16.iter().map(|&t| t as u32).collect();
                 continue;
             }
-
-            out_tokens.push(cur_tok);
-            generated += 1;
-            self.rt.decode_step(&[cur_tok as u32], &mut next);
-            cur_tok = sample_token(
-                self.rt.last_logits(),
-                &out_tokens,
-                &self.sampling,
-                &mut self.rng_state,
-            );
+            break;
         }
 
         let decode_secs = t_decode.elapsed().as_secs_f64();
@@ -493,9 +620,6 @@ impl<'a> ChatSession<'a> {
         } else {
             0.0
         };
-
-        // Feed TOK_END into KV cache so the next turn sees exact `<|assistant|>...<|end|><|user|>` alignment
-        self.rt.decode_step(&[TOK_END as u32], &mut next);
 
         let elapsed = t0.elapsed().as_secs_f64();
         let tps = generated as f64 / elapsed.max(1e-6);
@@ -553,10 +677,11 @@ pub fn run_specialist_cartridge(
     Ok(trie.decode_to_string(&out))
 }
 
-/// Runs the `--chat <chat.mei> [--math <math.mei>] [--prompt <text>] [--max-tokens N]` CLI.
+/// Runs the `--chat <chat.mei> [--math <math.mei>] [--code <code.mei>] [--prompt <text>] [--max-tokens N]` CLI.
 pub fn run_chat_cli(args: &[String]) -> Result<(), String> {
     let mut chat_path: Option<PathBuf> = None;
     let mut math_path: Option<PathBuf> = None;
+    let mut code_path: Option<PathBuf> = None;
     let mut scripted_prompt: Option<String> = None;
     let mut max_tokens: usize = 64;
     let mut sampling = SamplingConfig::default();
@@ -574,6 +699,12 @@ pub fn run_chat_cli(args: &[String]) -> Result<(), String> {
                 i += 1;
                 math_path = Some(PathBuf::from(
                     args.get(i).ok_or("--math requires a <math.mei> path")?,
+                ));
+            }
+            "--code" => {
+                i += 1;
+                code_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--code requires a <code.mei> path")?,
                 ));
             }
             "--prompt" => {
@@ -621,21 +752,31 @@ pub fn run_chat_cli(args: &[String]) -> Result<(), String> {
     }
 
     let chat_path = chat_path.ok_or("missing --chat <chat.mei>")?;
-    let mmap = open_mmap(&chat_path)
-        .map_err(|e| format!("mmap {}: {e}", chat_path.display()))?;
-    let model = MeiModel::from_cartridge_bytes(mmap.as_slice())?;
-    let mut session = ChatSession::with_sampling(&model, mmap.as_slice(), math_path, sampling)?;
+    let mut session = ChatSession::with_sampling(chat_path.clone(), math_path, code_path, sampling)?;
+
+    let (d_model, d_ff, n_prelude, n_core, n_coda, default_loops) = {
+        let mmap = session.chat_mmap.as_ref().unwrap();
+        let model = MeiModel::from_cartridge_bytes(mmap.as_slice())?;
+        (
+            model.config.d_model,
+            model.config.d_ff,
+            model.config.n_prelude,
+            model.config.n_core,
+            model.config.n_coda,
+            model.config.default_loops,
+        )
+    };
 
     let init_rss = self_rss();
     println!(
         "[chat] loaded {} (D={}, F={}, layers={}+{}+{}, loops={}) | PeakWorkingSetSize={:.2} MiB",
         chat_path.display(),
-        model.config.d_model,
-        model.config.d_ff,
-        model.config.n_prelude,
-        model.config.n_core,
-        model.config.n_coda,
-        model.config.default_loops,
+        d_model,
+        d_ff,
+        n_prelude,
+        n_core,
+        n_coda,
+        default_loops,
         init_rss.peak_working_set_bytes as f64 / (1024.0 * 1024.0)
     );
 

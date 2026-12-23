@@ -102,10 +102,13 @@ mod tests {
 
         assert_eq!(evaluate_math_expr("12 + 34 * 2").unwrap(), "80");
         assert_eq!(evaluate_math_expr("(100 - 25) / 3").unwrap(), "25");
+        assert_eq!(evaluate_math_expr("(120 + 180) / (2 + 3)").unwrap(), "60");
+        assert_eq!(evaluate_math_expr("-3.5 * 2 + 1").unwrap(), "-6");
         assert_eq!(evaluate_math_expr("solve: 3x + 7 = 22").unwrap(), "x = 5");
         assert_eq!(evaluate_math_expr("solve: -2x - 4 = 10").unwrap(), "x = -7");
+        assert_eq!(evaluate_math_expr("solve: 4x - 5 = 23").unwrap(), "x = 7");
 
-        // Create two synthetic 4M cartridges (chat.mei and math.mei) and test live mmap swap
+        // Create two synthetic 4M cartridges (chat.mei and math.mei) and test live zero-overlap mmap swap
         let cfg = compact_4m_config();
         let target = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -116,31 +119,37 @@ mod tests {
         write_synthetic_cartridge(&cfg, &chat_path).expect("write chat.mei");
         write_synthetic_cartridge(&cfg, &math_path).expect("write math.mei");
 
-        let mmap = open_mmap(&chat_path).expect("mmap chat.mei");
-        let model = MeiModel::from_cartridge_bytes(mmap.as_slice()).expect("parse chat.mei");
-
         // 1. Deterministic fallback (no math.mei)
-        let session_det =
-            ChatSession::new(&model, mmap.as_slice(), None).expect("init det session");
+        let mut session_det =
+            ChatSession::new(chat_path.clone(), None).expect("init det session");
         let (tok, ans) = session_det
             .handle_specialist_call(TOK_CALL_MATH, "solve: 4x + 8 = 20")
             .expect("det math call");
         assert_eq!(tok, TOK_RESULT_MATH);
         assert_eq!(ans, "x = 3");
 
-        // 2. Live mmap-swap to math.mei + multi-turn chat decode
-        let mut session_swap = ChatSession::new(&model, mmap.as_slice(), Some(math_path))
+        // 2. Two-tier symbolic pipeline: direct expression (no swap) + word-problem zero-overlap swap
+        let mut session_swap = ChatSession::new(chat_path, Some(math_path))
             .expect("init swap session");
-        let (tok2, _ans2) = session_swap
-            .handle_specialist_call(TOK_CALL_MATH, "2 + 2")
-            .expect("mmap-swapped math.mei call");
+        let (tok2, ans2) = session_swap
+            .handle_specialist_call(TOK_CALL_MATH, "(45 + 15) * 3")
+            .expect("direct math expr");
         assert_eq!(tok2, TOK_RESULT_MATH);
+        assert_eq!(ans2, "180");
+
+        let (tok3, _ans3) = session_swap
+            .handle_specialist_call(
+                TOK_CALL_MATH,
+                "Alice has 36 apples and gives 12 away, then splits the rest equally into 2 baskets",
+            )
+            .expect("zero-overlap mmap-swapped math.mei word-problem call");
+        assert_eq!(tok3, TOK_RESULT_MATH);
 
         let turn = session_swap.run_turn("Hello!", 8).expect("run chat turn");
         assert!(turn.tokens_generated <= 8);
         assert!(
-            turn.peak_rss_bytes <= 100 * 1024 * 1024,
-            "PeakWorkingSetSize {} exceeded 100 MiB",
+            turn.peak_rss_bytes <= 90 * 1024 * 1024,
+            "PeakWorkingSetSize {} exceeded 90 MiB",
             turn.peak_rss_bytes
         );
     }
