@@ -11,11 +11,14 @@ use std::time::Instant;
 
 use mei_core::format::{MeiCartridgeRef, SectionId};
 use mei_core::trie::{
-    CompactTrie, TOK_ASSISTANT, TOK_BOS, TOK_CALL_CODE, TOK_CALL_MATH, TOK_END, TOK_EOS,
-    TOK_ERROR_MATH, TOK_RESULT_CODE, TOK_RESULT_MATH, TOK_USER,
+    CompactTrie, TOK_ASSISTANT, TOK_BOS, TOK_CALL_CODE, TOK_CALL_LOGIC, TOK_CALL_MATH, TOK_END,
+    TOK_EOS, TOK_ERROR_LOGIC, TOK_ERROR_MATH, TOK_RESULT_CODE, TOK_RESULT_LOGIC, TOK_RESULT_MATH,
+    TOK_USER,
 };
 
+use crate::context::ContextManager;
 use crate::cpu::{CpuRuntime, CpuScratch, KvCache};
+use crate::logic::evaluate_logic_prog;
 use crate::mem::{open_mmap, self_rss, MmapFile};
 use crate::model::MeiModel;
 
@@ -57,6 +60,18 @@ pub fn evaluate_math_expr(raw: &str) -> Result<String, String> {
 
     let val = eval_arith(s)?;
     Ok(format_number(val))
+}
+
+/// Evaluates a math expression after resolving `$ans`, `$ans1`, `$ans2` via `ContextManager`.
+pub fn evaluate_math_expr_with_context(raw: &str, ctx: &ContextManager) -> Result<String, String> {
+    let resolved = ctx.resolve_ans_vars(raw);
+    evaluate_math_expr(&resolved)
+}
+
+fn parse_numeric_result(ans: &str) -> Option<f64> {
+    let s = ans.trim();
+    let num_str = s.strip_prefix("x = ").unwrap_or(s).trim();
+    num_str.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// Cleans a specialist cartridge's emitted text into a candidate symbolic math expression.
@@ -380,8 +395,10 @@ pub struct ChatSession {
     loops: usize,
     max_threads: i32,
     pub trie: CompactTrie,
+    pub context: ContextManager,
     pub math_path: Option<PathBuf>,
     pub code_path: Option<PathBuf>,
+    pub logic_path: Option<PathBuf>,
     pub sampling: SamplingConfig,
     pub rng_state: u64,
 }
@@ -391,13 +408,14 @@ impl ChatSession {
         chat_path: PathBuf,
         math_path: Option<PathBuf>,
     ) -> Result<Self, String> {
-        Self::with_sampling(chat_path, math_path, None, SamplingConfig::default())
+        Self::with_sampling(chat_path, math_path, None, None, SamplingConfig::default())
     }
 
     pub fn with_sampling(
         chat_path: PathBuf,
         math_path: Option<PathBuf>,
         code_path: Option<PathBuf>,
+        logic_path: Option<PathBuf>,
         sampling: SamplingConfig,
     ) -> Result<Self, String> {
         let mmap = open_mmap(&chat_path)
@@ -408,6 +426,7 @@ impl ChatSession {
             .and_then(|c| c.section(SectionId::Trie))
             .and_then(|b| CompactTrie::from_bytes(b).ok())
             .unwrap_or_else(CompactTrie::p0_default);
+        let context = ContextManager::new(trie.clone());
         let loops = model.config.default_loops.max(1) as usize;
         let rt = CpuRuntime::new(&model, 1, loops);
         let (kv, scratch, loops, max_threads) = rt.into_parts();
@@ -420,8 +439,10 @@ impl ChatSession {
             loops,
             max_threads,
             trie,
+            context,
             math_path,
             code_path,
+            logic_path,
             sampling,
             rng_state,
         })
@@ -464,13 +485,19 @@ impl ChatSession {
     ) -> Result<(u16, String), String> {
         match call_tok {
             TOK_CALL_MATH => {
-                if let Ok(exact) = evaluate_math_expr(payload) {
+                if let Ok(exact) = evaluate_math_expr_with_context(payload, &self.context) {
+                    if let Some(v) = parse_numeric_result(&exact) {
+                        self.context.record_math_result(v);
+                    }
                     return Ok((TOK_RESULT_MATH, exact));
                 }
                 if let Some(mpath) = self.math_path.clone() {
                     let raw = self.run_specialist_zero_overlap(&mpath, payload, 32)?;
                     let cleaned = clean_specialist_math_output(&raw);
-                    if let Ok(exact) = evaluate_math_expr(&cleaned) {
+                    if let Ok(exact) = evaluate_math_expr_with_context(&cleaned, &self.context) {
+                        if let Some(v) = parse_numeric_result(&exact) {
+                            self.context.record_math_result(v);
+                        }
                         Ok((TOK_RESULT_MATH, exact))
                     } else if !cleaned.is_empty() {
                         Ok((TOK_RESULT_MATH, cleaned))
@@ -478,8 +505,13 @@ impl ChatSession {
                         Ok((TOK_RESULT_MATH, raw))
                     }
                 } else {
-                    match evaluate_math_expr(payload) {
-                        Ok(ans) => Ok((TOK_RESULT_MATH, ans)),
+                    match evaluate_math_expr_with_context(payload, &self.context) {
+                        Ok(ans) => {
+                            if let Some(v) = parse_numeric_result(&ans) {
+                                self.context.record_math_result(v);
+                            }
+                            Ok((TOK_RESULT_MATH, ans))
+                        }
                         Err(e) => Ok((TOK_ERROR_MATH, e)),
                     }
                 }
@@ -492,6 +524,30 @@ impl ChatSession {
                     Ok((TOK_RESULT_CODE, "ok".to_string()))
                 }
             }
+            TOK_CALL_LOGIC => {
+                if let Ok(verdict) = evaluate_logic_prog(payload) {
+                    return Ok((TOK_RESULT_LOGIC, verdict));
+                }
+                if let Some(lpath) = self.logic_path.clone() {
+                    let raw = self.run_specialist_zero_overlap(&lpath, payload, 128)?;
+                    match evaluate_logic_prog(&raw) {
+                        Ok(verdict) => Ok((TOK_RESULT_LOGIC, verdict)),
+                        Err(e) => {
+                            let trimmed = raw.trim();
+                            if !trimmed.is_empty() {
+                                Ok((TOK_RESULT_LOGIC, trimmed.to_string()))
+                            } else {
+                                Ok((TOK_ERROR_LOGIC, e))
+                            }
+                        }
+                    }
+                } else {
+                    match evaluate_logic_prog(payload) {
+                        Ok(verdict) => Ok((TOK_RESULT_LOGIC, verdict)),
+                        Err(e) => Ok((TOK_ERROR_LOGIC, e)),
+                    }
+                }
+            }
             _ => Ok((TOK_ERROR_MATH, "unsupported specialist".to_string())),
         }
     }
@@ -501,6 +557,7 @@ impl ChatSession {
     /// `<|call:math|>` / `<|call:code|>` to swap in the specialist and resume `chat.mei`.
     pub fn run_turn(&mut self, user_input: &str, max_tokens: usize) -> Result<ChatTurnResult, String> {
         let t0 = Instant::now();
+        self.context.auto_pin_from_user_turn(user_input);
 
         let is_first = self.kv.as_ref().map(|k| k.pos[0] == 0).unwrap_or(true);
         let mut prompt_u16 = Vec::with_capacity(user_input.len() + 5);
@@ -561,7 +618,10 @@ impl ChatSession {
                         break;
                     }
 
-                    if cur_tok == TOK_CALL_MATH || cur_tok == TOK_CALL_CODE {
+                    if cur_tok == TOK_CALL_MATH
+                        || cur_tok == TOK_CALL_CODE
+                        || cur_tok == TOK_CALL_LOGIC
+                    {
                         let call_tok = cur_tok;
                         out_tokens.push(call_tok);
                         generated += 1;
@@ -703,11 +763,12 @@ pub fn run_specialist_cartridge(
     Ok(trie.decode_to_string(&out))
 }
 
-/// Runs the `--chat <chat.mei> [--math <math.mei>] [--code <code.mei>] [--prompt <text>] [--max-tokens N]` CLI.
+/// Runs the `--chat <chat.mei> [--math <math.mei>] [--code <code.mei>] [--logic <logic.mei>] [--prompt <text>] [--max-tokens N]` CLI.
 pub fn run_chat_cli(args: &[String]) -> Result<(), String> {
     let mut chat_path: Option<PathBuf> = None;
     let mut math_path: Option<PathBuf> = None;
     let mut code_path: Option<PathBuf> = None;
+    let mut logic_path: Option<PathBuf> = None;
     let mut scripted_prompt: Option<String> = None;
     let mut max_tokens: usize = 64;
     let mut sampling = SamplingConfig::default();
@@ -731,6 +792,12 @@ pub fn run_chat_cli(args: &[String]) -> Result<(), String> {
                 i += 1;
                 code_path = Some(PathBuf::from(
                     args.get(i).ok_or("--code requires a <code.mei> path")?,
+                ));
+            }
+            "--logic" => {
+                i += 1;
+                logic_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--logic requires a <logic.mei> path")?,
                 ));
             }
             "--prompt" => {
@@ -778,7 +845,8 @@ pub fn run_chat_cli(args: &[String]) -> Result<(), String> {
     }
 
     let chat_path = chat_path.ok_or("missing --chat <chat.mei>")?;
-    let mut session = ChatSession::with_sampling(chat_path.clone(), math_path, code_path, sampling)?;
+    let mut session =
+        ChatSession::with_sampling(chat_path.clone(), math_path, code_path, logic_path, sampling)?;
 
     let (d_model, d_ff, n_prelude, n_core, n_coda, default_loops) = {
         let mmap = session.chat_mmap.as_ref().unwrap();

@@ -97,14 +97,179 @@ fn upload_layer<'a>(ctx: &'a VkCtx, l: &LayerWeights<'_>, tag: &str) -> Result<V
     })
 }
 
+#[inline]
+fn apply_rope_inplace(buf: &mut [f32], n_heads: usize, head_dim: usize, pos: usize) {
+    let half = head_dim / 2;
+    let pos_f = pos as f32;
+    let hd_f = head_dim as f32;
+    for i in 0..half {
+        let freq = 1.0f32 / 10000.0f32.powf((2 * i) as f32 / hd_f);
+        let angle = pos_f * freq;
+        let (s, c) = angle.sin_cos();
+        for h in 0..n_heads {
+            let base = h * head_dim;
+            let x1 = buf[base + i];
+            let x2 = buf[base + i + half];
+            buf[base + i] = x1 * c - x2 * s;
+            buf[base + i + half] = x1 * s + x2 * c;
+        }
+    }
+}
+
+/// Per-effective-layer ring-buffer Q8 KV cache matching `cpu.rs`.
+struct VkKvCache {
+    max_batch: usize,
+    window: usize,
+    kv_dim: usize,
+    k_q: Vec<i8>,
+    k_s: Vec<f32>,
+    v_q: Vec<i8>,
+    v_s: Vec<f32>,
+    pos: Vec<usize>,
+}
+
+impl VkKvCache {
+    fn new(n_layers: usize, max_batch: usize, window: usize, kv_dim: usize) -> Self {
+        let total_slots = n_layers * max_batch * window;
+        Self {
+            max_batch,
+            window,
+            kv_dim,
+            k_q: vec![0i8; total_slots * kv_dim],
+            k_s: vec![0.0f32; total_slots],
+            v_q: vec![0i8; total_slots * kv_dim],
+            v_s: vec![0.0f32; total_slots],
+            pos: vec![0usize; max_batch],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pos.fill(0);
+    }
+
+    #[inline]
+    fn slot_index(&self, layer: usize, b: usize, slot: usize) -> usize {
+        ((layer * self.max_batch + b) * self.window) + slot
+    }
+
+    #[inline]
+    fn write_kv(&mut self, layer: usize, b: usize, k_row: &[f32], v_row: &[f32]) {
+        let slot = self.pos[b] % self.window;
+        let idx = self.slot_index(layer, b, slot);
+        let base = idx * self.kv_dim;
+
+        let mut k_amax = 0.0f32;
+        let mut v_amax = 0.0f32;
+        for i in 0..self.kv_dim {
+            k_amax = k_amax.max(k_row[i].abs());
+            v_amax = v_amax.max(v_row[i].abs());
+        }
+        let ks = if k_amax > 0.0 { k_amax / 127.0 } else { 1.0 };
+        let vs = if v_amax > 0.0 { v_amax / 127.0 } else { 1.0 };
+        let inv_ks = 1.0 / ks;
+        let inv_vs = 1.0 / vs;
+        self.k_s[idx] = ks;
+        self.v_s[idx] = vs;
+        for i in 0..self.kv_dim {
+            self.k_q[base + i] = (k_row[i] * inv_ks).round().clamp(-127.0, 127.0) as i8;
+            self.v_q[base + i] = (v_row[i] * inv_vs).round().clamp(-127.0, 127.0) as i8;
+        }
+    }
+
+    fn advance(&mut self, batch: usize) {
+        for b in 0..batch {
+            self.pos[b] += 1;
+        }
+    }
+}
+
+fn causal_gqa_attention(
+    kv: &mut VkKvCache,
+    scores: &mut [f32],
+    q: &mut [f32],
+    k: &mut [f32],
+    v: &[f32],
+    attn_out: &mut [f32],
+    eff_idx: usize,
+    batch: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+) {
+    let d = n_heads * head_dim;
+    let kv_dim = n_kv_heads * head_dim;
+    let inv_sqrt_hd = 1.0 / (head_dim as f32).sqrt();
+
+    for b in 0..batch {
+        let pos = kv.pos[b];
+        apply_rope_inplace(&mut q[b * d..(b + 1) * d], n_heads, head_dim, pos);
+        apply_rope_inplace(&mut k[b * kv_dim..(b + 1) * kv_dim], n_kv_heads, head_dim, pos);
+
+        let k_row = &k[b * kv_dim..(b + 1) * kv_dim];
+        let v_row = &v[b * kv_dim..(b + 1) * kv_dim];
+        kv.write_kv(eff_idx, b, k_row, v_row);
+
+        let valid_len = (pos + 1).min(kv.window);
+        let q_b = &q[b * d..(b + 1) * d];
+        let out_b = &mut attn_out[b * d..(b + 1) * d];
+        out_b.fill(0.0);
+
+        for h_idx in 0..n_heads {
+            let kv_h = h_idx * n_kv_heads / n_heads;
+            let q_head = &q_b[h_idx * head_dim..(h_idx + 1) * head_dim];
+            let mut max_s = f32::NEG_INFINITY;
+            for t in 0..valid_len {
+                let slot = t % kv.window;
+                let idx = kv.slot_index(eff_idx, b, slot);
+                let ks = kv.k_s[idx];
+                let k_base = idx * kv_dim + kv_h * head_dim;
+                let mut dot = 0.0f32;
+                for j in 0..head_dim {
+                    dot += q_head[j] * (kv.k_q[k_base + j] as f32);
+                }
+                let s = dot * ks * inv_sqrt_hd;
+                scores[t] = s;
+                if s > max_s {
+                    max_s = s;
+                }
+            }
+            let mut sum_exp = 0.0f32;
+            for t in 0..valid_len {
+                let e = (scores[t] - max_s).exp();
+                scores[t] = e;
+                sum_exp += e;
+            }
+            let inv_sum = 1.0 / sum_exp.max(1e-12);
+            let out_head = &mut out_b[h_idx * head_dim..(h_idx + 1) * head_dim];
+            for t in 0..valid_len {
+                let w = scores[t] * inv_sum;
+                let slot = t % kv.window;
+                let idx = kv.slot_index(eff_idx, b, slot);
+                let vs = kv.v_s[idx] * w;
+                let v_base = idx * kv_dim + kv_h * head_dim;
+                for j in 0..head_dim {
+                    out_head[j] += (kv.v_q[v_base + j] as f32) * vs;
+                }
+            }
+        }
+    }
+}
+
 pub struct VkRuntime<'a> {
     ctx: &'a VkCtx,
     shaders: ShaderLib<'a>,
     cmd: VkCmd<'a>,
     d: u32,
     f: u32,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    kv_dim: usize,
     max_batch: u32,
     loops: usize,
+    kv: VkKvCache,
+    scores: Vec<f32>,
+    attn_out_host: Vec<f32>,
     embed_q8: VkQ8Weight<'a>,
     prelude: Vec<VkLayer<'a>>,
     core: Vec<VkLayer<'a>>,
@@ -150,7 +315,11 @@ impl<'a> VkRuntime<'a> {
         let cfg = &model.config;
         let d = cfg.d_model;
         let f = cfg.d_ff;
+        let n_heads = cfg.n_heads as usize;
+        let n_kv_heads = cfg.n_kv_heads as usize;
+        let head_dim = cfg.head_dim as usize;
         let kv_dim = (cfg.n_kv_heads as u32) * (cfg.head_dim as u32);
+        let eff_layers = model.effective_layers(loops);
         let vocab = cfg.vocab_size;
         let mb = max_batch as u32;
 
@@ -208,8 +377,15 @@ impl<'a> VkRuntime<'a> {
             cmd,
             d,
             f,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            kv_dim: kv_dim as usize,
             max_batch: mb,
             loops,
+            kv: VkKvCache::new(eff_layers, max_batch, cfg.context_window as usize, kv_dim as usize),
+            scores: vec![0.0f32; cfg.context_window as usize],
+            attn_out_host: vec![0.0f32; max_batch * d as usize],
             embed_q8,
             prelude,
             core,
@@ -232,6 +408,10 @@ impl<'a> VkRuntime<'a> {
 
     pub fn peak_vram_bytes(&self) -> u64 {
         self.ctx.peak_device_bytes()
+    }
+
+    pub fn reset_kv(&mut self) {
+        self.kv.reset();
     }
 
     fn record_rmsnorm_q(
@@ -301,176 +481,203 @@ impl<'a> VkRuntime<'a> {
         cmd.dispatch(pipe, &[gu, dummy, xq, xs, xsum], None, Some(&push), batch, 1, 1)
     }
 
-    fn record_layer(
-        cmd: &VkCmd<'a>,
-        shaders: &mut ShaderLib<'a>,
-        l: &VkLayer<'a>,
+    fn run_layer_with_attn(
+        &mut self,
+        layer_group: usize,
+        layer_idx: usize,
+        eff_idx: usize,
         batch: u32,
-        d: u32,
-        f: u32,
-        x: &VkBuf<'a>,
-        q: &VkBuf<'a>,
-        k: &VkBuf<'a>,
-        v: &VkBuf<'a>,
-        proj: &VkBuf<'a>,
-        gu: &VkBuf<'a>,
-        xq: &VkBuf<'a>,
-        xs: &VkBuf<'a>,
-        xsum: &VkBuf<'a>,
-        dummy: &VkBuf<'a>,
     ) -> Result<(), String> {
+        let d = self.d;
+        let f = self.f;
         let kp_d = t2_kp(d as usize) as u32;
         let kp_f = t2_kp(f as usize) as u32;
+        let b_usize = batch as usize;
 
-        // 1. Attn RMSNorm + int8 quantize
-        Self::record_rmsnorm_q(cmd, shaders, x, &l.norm_attn, dummy, xq, xs, xsum, batch, d, kp_d)?;
-        cmd.barrier()?;
+        let l = match layer_group {
+            0 => &self.prelude[layer_idx],
+            1 => &self.core[layer_idx],
+            _ => &self.coda[layer_idx],
+        };
 
-        // 2. Q, K, V projections (all read the same quantized xq/xs/xsum in parallel!)
-        ops::record_gemm_t2(cmd, shaders, &l.wq.wt, &l.wq.wsc, xq, xs, q, dummy, xsum, batch, l.wq.n, l.wq.kp)?;
-        ops::record_gemm_t2(cmd, shaders, &l.wk.wt, &l.wk.wsc, xq, xs, k, dummy, xsum, batch, l.wk.n, l.wk.kp)?;
-        ops::record_gemm_t2(cmd, shaders, &l.wv.wt, &l.wv.wsc, xq, xs, v, dummy, xsum, batch, l.wv.n, l.wv.kp)?;
-        cmd.barrier()?;
+        // Phase A (GPU): Attn RMSNorm + Q, K, V projections
+        self.cmd.begin(true)?;
+        Self::record_rmsnorm_q(
+            &self.cmd, &mut self.shaders, &self.x, &l.norm_attn, &self.dummy,
+            &self.xq, &self.xs, &self.xsum, batch, d, kp_d,
+        )?;
+        self.cmd.barrier()?;
+        ops::record_gemm_t2(&self.cmd, &mut self.shaders, &l.wq.wt, &l.wq.wsc, &self.xq, &self.xs, &self.q, &self.dummy, &self.xsum, batch, l.wq.n, l.wq.kp)?;
+        ops::record_gemm_t2(&self.cmd, &mut self.shaders, &l.wk.wt, &l.wk.wsc, &self.xq, &self.xs, &self.k, &self.dummy, &self.xsum, batch, l.wk.n, l.wk.kp)?;
+        ops::record_gemm_t2(&self.cmd, &mut self.shaders, &l.wv.wt, &l.wv.wsc, &self.xq, &self.xs, &self.v, &self.dummy, &self.xsum, batch, l.wv.n, l.wv.kp)?;
+        self.cmd.end()?;
+        self.cmd.submit(true)?;
 
-        // 3. Quantize Q/attn_out -> Wo projection -> residual add
-        Self::record_quant_rows(cmd, shaders, q, dummy, xq, xs, xsum, batch, d, kp_d)?;
-        cmd.barrier()?;
-        ops::record_gemm_t2(cmd, shaders, &l.wo.wt, &l.wo.wsc, xq, xs, proj, dummy, xsum, batch, l.wo.n, l.wo.kp)?;
-        cmd.barrier()?;
-        ops::record_axpy(cmd, shaders, proj, x, batch * d, 1.0)?;
-        cmd.barrier()?;
+        // Phase B (Host): Half-split RoPE + per-effective-layer KV cache + causal GQA attention
+        let mut q_host: Vec<f32> = self.q.read_vec(0, b_usize * d as usize)?;
+        let mut k_host: Vec<f32> = self.k.read_vec(0, b_usize * self.kv_dim)?;
+        let v_host: Vec<f32> = self.v.read_vec(0, b_usize * self.kv_dim)?;
+        causal_gqa_attention(
+            &mut self.kv,
+            &mut self.scores,
+            &mut q_host,
+            &mut k_host,
+            &v_host,
+            &mut self.attn_out_host[..b_usize * d as usize],
+            eff_idx,
+            b_usize,
+            self.n_heads,
+            self.n_kv_heads,
+            self.head_dim,
+        );
+        self.q.write_slice(0, &self.attn_out_host[..b_usize * d as usize])?;
 
-        // 4. FFN RMSNorm + int8 quantize -> fused [Gate; Up] projection
-        Self::record_rmsnorm_q(cmd, shaders, x, &l.norm_ffn, dummy, xq, xs, xsum, batch, d, kp_d)?;
-        cmd.barrier()?;
-        ops::record_gemm_t2(cmd, shaders, &l.wgu.wt, &l.wgu.wsc, xq, xs, gu, dummy, xsum, batch, l.wgu.n, l.wgu.kp)?;
-        cmd.barrier()?;
+        // Phase C (GPU): Quantize attn_out -> Wo -> residual -> FFN -> residual
+        let l = match layer_group {
+            0 => &self.prelude[layer_idx],
+            1 => &self.core[layer_idx],
+            _ => &self.coda[layer_idx],
+        };
+        self.cmd.begin(true)?;
+        Self::record_quant_rows(&self.cmd, &mut self.shaders, &self.q, &self.dummy, &self.xq, &self.xs, &self.xsum, batch, d, kp_d)?;
+        self.cmd.barrier()?;
+        ops::record_gemm_t2(&self.cmd, &mut self.shaders, &l.wo.wt, &l.wo.wsc, &self.xq, &self.xs, &self.proj, &self.dummy, &self.xsum, batch, l.wo.n, l.wo.kp)?;
+        self.cmd.barrier()?;
+        ops::record_axpy(&self.cmd, &mut self.shaders, &self.proj, &self.x, batch * d, 1.0)?;
+        self.cmd.barrier()?;
 
-        // 5. Fused SwiGLU + int8 quantize -> Down projection -> residual add
-        Self::record_quant_rows_swiglu(cmd, shaders, gu, dummy, xq, xs, xsum, batch, f, kp_f)?;
-        cmd.barrier()?;
-        ops::record_gemm_t2(cmd, shaders, &l.wd.wt, &l.wd.wsc, xq, xs, proj, dummy, xsum, batch, l.wd.n, l.wd.kp)?;
-        cmd.barrier()?;
-        ops::record_axpy(cmd, shaders, proj, x, batch * d, 1.0)?;
-        cmd.barrier()?;
+        Self::record_rmsnorm_q(&self.cmd, &mut self.shaders, &self.x, &l.norm_ffn, &self.dummy, &self.xq, &self.xs, &self.xsum, batch, d, kp_d)?;
+        self.cmd.barrier()?;
+        ops::record_gemm_t2(&self.cmd, &mut self.shaders, &l.wgu.wt, &l.wgu.wsc, &self.xq, &self.xs, &self.gu, &self.dummy, &self.xsum, batch, l.wgu.n, l.wgu.kp)?;
+        self.cmd.barrier()?;
+
+        Self::record_quant_rows_swiglu(&self.cmd, &mut self.shaders, &self.gu, &self.dummy, &self.xq, &self.xs, &self.xsum, batch, f, kp_f)?;
+        self.cmd.barrier()?;
+        ops::record_gemm_t2(&self.cmd, &mut self.shaders, &l.wd.wt, &l.wd.wsc, &self.xq, &self.xs, &self.proj, &self.dummy, &self.xsum, batch, l.wd.n, l.wd.kp)?;
+        self.cmd.barrier()?;
+        ops::record_axpy(&self.cmd, &mut self.shaders, &self.proj, &self.x, batch * d, 1.0)?;
+        self.cmd.end()?;
+        self.cmd.submit(true)?;
         Ok(())
     }
 
-    /// Executes `steps` full looped decode steps for `batch` streams in batched GPU submissions.
+    /// Executes `steps` full looped decode steps with RoPE + KV cache + causal GQA attention.
     pub fn run_decode_steps(&mut self, batch: usize, steps: usize) -> Result<f64, String> {
         let b = batch as u32;
         assert!(b <= self.max_batch);
         let kp_d = t2_kp(self.d as usize) as u32;
-
-        // Record the full looped decode step ONCE into the reusable command buffer
-        self.cmd.begin(true)?;
-
-        for l in &self.prelude {
-            Self::record_layer(
-                &self.cmd,
-                &mut self.shaders,
-                l,
-                b,
-                self.d,
-                self.f,
-                &self.x,
-                &self.q,
-                &self.k,
-                &self.v,
-                &self.proj,
-                &self.gu,
-                &self.xq,
-                &self.xs,
-                &self.xsum,
-                &self.dummy,
-            )?;
-        }
-
-        // Loop injection + core loops
-        for lp in 0..self.loops {
-            if lp > 0 {
-                ops::record_axpy(&self.cmd, &mut self.shaders, &self.x_orig, &self.x, b * self.d, 0.5)?;
-                self.cmd.barrier()?;
-            }
-            for l in &self.core {
-                Self::record_layer(
-                    &self.cmd,
-                    &mut self.shaders,
-                    l,
-                    b,
-                    self.d,
-                    self.f,
-                    &self.x,
-                    &self.q,
-                    &self.k,
-                    &self.v,
-                    &self.proj,
-                    &self.gu,
-                    &self.xq,
-                    &self.xs,
-                    &self.xsum,
-                    &self.dummy,
-                )?;
-            }
-        }
-
-        for l in &self.coda {
-            Self::record_layer(
-                &self.cmd,
-                &mut self.shaders,
-                l,
-                b,
-                self.d,
-                self.f,
-                &self.x,
-                &self.q,
-                &self.k,
-                &self.v,
-                &self.proj,
-                &self.gu,
-                &self.xq,
-                &self.xs,
-                &self.xsum,
-                &self.dummy,
-            )?;
-        }
-
-        // Final RMSNorm + tied Q8 LM head
-        Self::record_rmsnorm_q(
-            &self.cmd,
-            &mut self.shaders,
-            &self.x,
-            &self.norm_final,
-            &self.dummy,
-            &self.xq,
-            &self.xs,
-            &self.xsum,
-            b,
-            self.d,
-            kp_d,
-        )?;
-        self.cmd.barrier()?;
-        ops::record_gemm_q8(
-            &self.cmd,
-            &mut self.shaders,
-            &self.embed_q8.wq,
-            &self.embed_q8.wsc,
-            &self.xq,
-            &self.xs,
-            &self.logits,
-            &self.dummy,
-            b,
-            self.embed_q8.n,
-            self.embed_q8.kp,
-        )?;
-        self.cmd.end()?;
+        let n_pre = self.prelude.len();
+        let n_core = self.core.len();
+        let n_coda = self.coda.len();
 
         let t0 = std::time::Instant::now();
         for _ in 0..steps {
+            let mut eff_idx = 0usize;
+            for i in 0..n_pre {
+                self.run_layer_with_attn(0, i, eff_idx, b)?;
+                eff_idx += 1;
+            }
+
+            // Snapshot prelude output as loop anchor x_orig
+            let x_snap: Vec<f32> = self.x.read_vec(0, batch * self.d as usize)?;
+            self.x_orig.write_slice(0, &x_snap)?;
+
+            for lp in 0..self.loops {
+                if lp > 0 {
+                    self.cmd.begin(true)?;
+                    ops::record_axpy(&self.cmd, &mut self.shaders, &self.x_orig, &self.x, b * self.d, 0.5)?;
+                    self.cmd.end()?;
+                    self.cmd.submit(true)?;
+                }
+                for i in 0..n_core {
+                    self.run_layer_with_attn(1, i, eff_idx, b)?;
+                    eff_idx += 1;
+                }
+            }
+
+            for i in 0..n_coda {
+                self.run_layer_with_attn(2, i, eff_idx, b)?;
+                eff_idx += 1;
+            }
+
+            // Final RMSNorm + tied Q8 LM head
+            self.cmd.begin(true)?;
+            Self::record_rmsnorm_q(
+                &self.cmd,
+                &mut self.shaders,
+                &self.x,
+                &self.norm_final,
+                &self.dummy,
+                &self.xq,
+                &self.xs,
+                &self.xsum,
+                b,
+                self.d,
+                kp_d,
+            )?;
+            self.cmd.barrier()?;
+            ops::record_gemm_q8(
+                &self.cmd,
+                &mut self.shaders,
+                &self.embed_q8.wq,
+                &self.embed_q8.wsc,
+                &self.xq,
+                &self.xs,
+                &self.logits,
+                &self.dummy,
+                b,
+                self.embed_q8.n,
+                self.embed_q8.kp,
+            )?;
+            self.cmd.end()?;
             self.cmd.submit(true)?;
+            self.kv.advance(batch);
         }
         let dt = t0.elapsed().as_secs_f64();
         let total_tokens = (batch * steps) as f64;
         Ok(total_tokens / dt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rope_half_split_identity_at_pos_zero_and_rotates_at_pos_one() {
+        let mut v = vec![1.0f32, 2.0, 3.0, 4.0];
+        apply_rope_inplace(&mut v, 1, 4, 0);
+        assert!((v[0] - 1.0).abs() < 1e-6);
+        assert!((v[2] - 3.0).abs() < 1e-6);
+
+        let mut v1 = vec![1.0f32, 0.0, 0.0, 0.0];
+        apply_rope_inplace(&mut v1, 1, 4, 1);
+        assert!((v1[0] - 1.0f32.cos()).abs() < 1e-5);
+        assert!((v1[2] - 1.0f32.sin()).abs() < 1e-5);
+    }
+
+    #[test]
+    fn causal_gqa_attention_attends_over_kv_cache() {
+        let n_heads = 2;
+        let n_kv_heads = 1;
+        let head_dim = 4;
+        let d = n_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+        let mut kv = VkKvCache::new(1, 1, 8, kv_dim);
+        let mut scores = vec![0.0f32; 8];
+        let mut attn_out = vec![0.0f32; d];
+
+        // Step 0: V0 = [1, 2, 3, 4], Q0 != V0
+        let mut q0 = vec![0.0f32; d];
+        let mut k0 = vec![1.0f32, 0.0, 0.0, 0.0];
+        let v0 = vec![1.0f32, 2.0, 3.0, 4.0];
+        causal_gqa_attention(&mut kv, &mut scores, &mut q0, &mut k0, &v0, &mut attn_out, 0, 1, n_heads, n_kv_heads, head_dim);
+        kv.advance(1);
+        // At pos 0, softmax weight is 1.0 on V0, so every head outputs V0 (not Q0!)
+        for h in 0..n_heads {
+            for j in 0..head_dim {
+                assert!((attn_out[h * head_dim + j] - v0[j]).abs() < 0.05);
+            }
+        }
     }
 }

@@ -1,6 +1,8 @@
 pub mod chat;
+pub mod context;
 pub mod cpu;
 pub mod ffi;
+pub mod logic;
 pub mod mem;
 pub mod model;
 pub mod vk;
@@ -98,7 +100,7 @@ mod tests {
     #[test]
     fn deterministic_math_handler_and_live_cartridge_swapper() {
         use crate::chat::{evaluate_math_expr, ChatSession};
-        use mei_core::trie::{TOK_CALL_MATH, TOK_RESULT_MATH};
+        use mei_core::trie::{TOK_CALL_LOGIC, TOK_CALL_MATH, TOK_RESULT_LOGIC, TOK_RESULT_MATH};
 
         assert_eq!(evaluate_math_expr("12 + 34 * 2").unwrap(), "80");
         assert_eq!(evaluate_math_expr("(100 - 25) / 3").unwrap(), "25");
@@ -140,6 +142,23 @@ mod tests {
             .expect("direct math expr");
         assert_eq!(tok2, TOK_RESULT_MATH);
         assert_eq!(ans2, "180");
+
+        // 2b. $ans register chaining
+        let (tok_ans, ans_chain) = session_swap
+            .handle_specialist_call(TOK_CALL_MATH, "$ans + 20")
+            .expect("$ans chained math expr");
+        assert_eq!(tok_ans, TOK_RESULT_MATH);
+        assert_eq!(ans_chain, "200");
+
+        // 2c. Direct deterministic logic specialist (0 swap)
+        let (tok_logic, logic_res) = session_swap
+            .handle_specialist_call(
+                TOK_CALL_LOGIC,
+                "fact: contains(peanut_butter, peanuts); query: contains(peanut_butter, peanuts)",
+            )
+            .expect("direct logic call");
+        assert_eq!(tok_logic, TOK_RESULT_LOGIC);
+        assert!(logic_res.contains("VERDICT=YES"), "got: {logic_res}");
 
         let (tok3, _ans3) = session_swap
             .handle_specialist_call(

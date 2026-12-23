@@ -32,6 +32,9 @@ pub const TOK_MEM: u16 = 271;
 pub const TOK_SYS: u16 = 272;
 pub const TOK_THINK: u16 = 273;
 pub const TOK_SEP: u16 = 274;
+pub const TOK_CALL_LOGIC: u16 = 275;
+pub const TOK_RESULT_LOGIC: u16 = 276;
+pub const TOK_ERROR_LOGIC: u16 = 277;
 
 const TRIE_MAGIC: [u8; 4] = *b"MTR1";
 const NO_TOKEN: u16 = u16::MAX;
@@ -57,9 +60,9 @@ pub const CONTROL_TOKENS: [&str; 32] = [
     "<|sys|>",
     "<|think|>",
     "<|sep|>",
-    "<|rsv0|>",
-    "<|rsv1|>",
-    "<|rsv2|>",
+    "<|call:logic|>",
+    "<|result:logic|>",
+    "<|error:logic|>",
     "<|rsv3|>",
     "<|rsv4|>",
     "<|rsv5|>",
@@ -603,5 +606,19 @@ Step 1: subtract 8 from both sides to get 4x = 12. Step 2: divide by 4 to get x 
             corpus.len(),
             ids.len()
         );
+    }
+
+    #[test]
+    fn logic_control_tokens_reserved_cleanly() {
+        let trie = CompactTrie::p0_default();
+        assert_eq!(TOK_CALL_LOGIC, 275);
+        assert_eq!(TOK_RESULT_LOGIC, 276);
+        assert_eq!(TOK_ERROR_LOGIC, 277);
+        assert_eq!(trie.encode_str("<|call:logic|>"), vec![TOK_CALL_LOGIC]);
+        assert_eq!(trie.encode_str("<|result:logic|>"), vec![TOK_RESULT_LOGIC]);
+        assert_eq!(trie.encode_str("<|error:logic|>"), vec![TOK_ERROR_LOGIC]);
+        assert_eq!(trie.decode(&[TOK_CALL_LOGIC]), b"<|call:logic|>");
+        assert_eq!(trie.decode(&[TOK_RESULT_LOGIC]), b"<|result:logic|>");
+        assert_eq!(trie.decode(&[TOK_ERROR_LOGIC]), b"<|error:logic|>");
     }
 }

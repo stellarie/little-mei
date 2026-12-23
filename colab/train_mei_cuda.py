@@ -25,6 +25,17 @@ TOK_ASSISTANT = 260
 TOK_END = 261
 TOK_CALL_MATH = 262
 TOK_CALL_CODE = 263
+TOK_CALL_ARCH = 264
+TOK_RESULT_MATH = 265
+TOK_RESULT_CODE = 266
+TOK_RESULT_ARCH = 267
+TOK_ERROR_MATH = 268
+TOK_ERROR_CODE = 269
+TOK_ERROR_ARCH = 270
+TOOL_OUTPUT_START_TOKENS = frozenset({
+    TOK_RESULT_MATH, TOK_RESULT_CODE, TOK_RESULT_ARCH,
+    TOK_ERROR_MATH, TOK_ERROR_CODE, TOK_ERROR_ARCH,
+})
 NO_TOKEN = 0xFFFF
 
 ALIGNMENT = 128
@@ -46,7 +57,13 @@ ARCH_CONFIGS = {
     "600m": dict(
         vocab_size=2048, d_model=2048, d_ff=6144, n_heads=32, n_kv_heads=1,
         head_dim=64, n_prelude=1, n_core=10, n_coda=1, default_loops=2,
-        max_loops=4, context_window=2048,
+        max_loops=4, context_window=2048, rope_theta=10000.0,
+    ),
+    "640m": dict(
+        vocab_size=2048, d_model=2048, d_ff=6144, n_heads=32, n_kv_heads=2,
+        head_dim=64, n_prelude=1, n_core=12, n_coda=1, default_loops=4,
+        max_loops=4, context_window=4096, rope_theta=50000.0,
+        qk_norm=True, untied_loop_norms=True, learned_loop_alpha=True,
     ),
 }
 
@@ -315,7 +332,18 @@ def encode_turns(trie: CompactTrie, turns):
         toks.extend(u_ids); masks.extend([0] * len(u_ids))
         toks.append(TOK_END); masks.append(0)
         toks.append(TOK_ASSISTANT); masks.append(0)
-        toks.extend(a_ids); masks.extend([1] * len(a_ids))
+        in_tool_output = False
+        for tid in a_ids:
+            toks.append(tid)
+            if tid in TOOL_OUTPUT_START_TOKENS:
+                in_tool_output = True
+                masks.append(0)
+            elif in_tool_output:
+                masks.append(0)
+                if tid == TOK_END:
+                    in_tool_output = False
+            else:
+                masks.append(1)
         toks.append(TOK_END); masks.append(1)
     if not has_turn:
         return [], []
@@ -447,11 +475,20 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
 
 
 class MeiBlock(nn.Module):
-    def __init__(self, d_model: int, d_ff: int, n_heads: int, n_kv_heads: int, head_dim: int):
+    def __init__(
+        self,
+        d_model: int,
+        d_ff: int,
+        n_heads: int,
+        n_kv_heads: int,
+        head_dim: int,
+        qk_norm: bool = False,
+    ):
         super().__init__()
         self.n_heads = n_heads
         self.n_kv_heads = n_kv_heads
         self.head_dim = head_dim
+        self.qk_norm = qk_norm
         kv_dim = n_kv_heads * head_dim
 
         self.norm_attn = RMSNorm(d_model)
@@ -459,6 +496,9 @@ class MeiBlock(nn.Module):
         self.wk = T2Linear(d_model, kv_dim)
         self.wv = T2Linear(d_model, kv_dim)
         self.wo = T2Linear(d_model, d_model)
+        if qk_norm:
+            self.q_norm = RMSNorm(head_dim)
+            self.k_norm = RMSNorm(head_dim)
 
         self.norm_ffn = RMSNorm(d_model)
         self.wg = T2Linear(d_model, d_ff)
@@ -471,6 +511,9 @@ class MeiBlock(nn.Module):
         q = self.wq(h).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.wk(h).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = self.wv(h).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        if self.qk_norm:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
         q = apply_rope(q, cos, sin)
         k = apply_rope(k, cos, sin)
         if self.n_kv_heads != self.n_heads:
@@ -498,16 +541,28 @@ class LittleMeiModel(nn.Module):
         self.embed = nn.Embedding(cfg["vocab_size"], d)
         nn.init.normal_(self.embed.weight, mean=0.0, std=0.02)
 
-        inv_freq = 1.0 / (10000.0 ** (torch.arange(0, hd, 2, dtype=torch.float32) / hd))
+        rope_theta = float(cfg.get("rope_theta", 10000.0))
+        qk_norm = bool(cfg.get("qk_norm", False))
+        self.untied_loop_norms = bool(cfg.get("untied_loop_norms", False))
+        self.learned_loop_alpha = bool(cfg.get("learned_loop_alpha", False))
+
+        inv_freq = 1.0 / (rope_theta ** (torch.arange(0, hd, 2, dtype=torch.float32) / hd))
         t = torch.arange(cfg["context_window"], dtype=torch.float32)
         freqs = torch.outer(t, inv_freq)
         self.register_buffer("rope_cos", freqs.cos().view(1, 1, cfg["context_window"], hd // 2), persistent=False)
         self.register_buffer("rope_sin", freqs.sin().view(1, 1, cfg["context_window"], hd // 2), persistent=False)
 
-        self.prelude = nn.ModuleList([MeiBlock(d, f, nh, nkv, hd) for _ in range(cfg["n_prelude"])])
-        self.core = nn.ModuleList([MeiBlock(d, f, nh, nkv, hd) for _ in range(cfg["n_core"])])
-        self.coda = nn.ModuleList([MeiBlock(d, f, nh, nkv, hd) for _ in range(cfg["n_coda"])])
-        self.norm_loop = RMSNorm(d)
+        self.prelude = nn.ModuleList([MeiBlock(d, f, nh, nkv, hd, qk_norm=qk_norm) for _ in range(cfg["n_prelude"])])
+        self.core = nn.ModuleList([MeiBlock(d, f, nh, nkv, hd, qk_norm=qk_norm) for _ in range(cfg["n_core"])])
+        self.coda = nn.ModuleList([MeiBlock(d, f, nh, nkv, hd, qk_norm=qk_norm) for _ in range(cfg["n_coda"])])
+        if self.untied_loop_norms:
+            self.norm_loops = nn.ModuleList([RMSNorm(d) for _ in range(cfg["max_loops"])])
+            self.norm_loop = self.norm_loops[0]
+        else:
+            self.norm_loop = RMSNorm(d)
+        if self.learned_loop_alpha:
+            alpha_init = [1.0 / (2.0 ** i) for i in range(cfg["max_loops"])]
+            self.loop_alpha = nn.Parameter(torch.tensor(alpha_init, dtype=torch.float32))
         self.norm_final = RMSNorm(d)
 
         self.enable_jepa = enable_jepa
@@ -539,7 +594,11 @@ class LittleMeiModel(nn.Module):
         x_orig = x
         for lp in range(loops):
             if lp > 0:
-                x = self.norm_loop(x) + x_orig
+                ln = self.norm_loops[lp] if self.untied_loop_norms else self.norm_loop
+                if self.learned_loop_alpha:
+                    x = ln(x) + self.loop_alpha[lp].to(x.dtype) * x_orig
+                else:
+                    x = ln(x) + x_orig
             for blk in self.core:
                 x = blk(x, cos, sin)
         for blk in self.coda:
@@ -771,7 +830,16 @@ class StreamingPackedDataset:
         "<tool_call>",
     )
 
-    def __init__(self, seq_len: int, stage: str, trie: CompactTrie, data_dir: Path, replay_ratio: float = 0.25):
+    def __init__(
+        self,
+        seq_len: int,
+        stage: str,
+        trie: CompactTrie,
+        data_dir: Path,
+        replay_ratio: float = 0.25,
+        split: str = "train",
+        seed_offset: int = 0,
+    ):
         try:
             from datasets import load_dataset
         except ImportError as exc:
@@ -782,6 +850,8 @@ class StreamingPackedDataset:
         self.trie = trie
         self.data_dir = data_dir
         self.replay_ratio = replay_ratio
+        self.split = split
+        self.seed_offset = seed_offset
         self._load_dataset = load_dataset
         self._fw_iter = None
         self._st_iter = None
@@ -796,6 +866,7 @@ class StreamingPackedDataset:
 
         self._math_iters = []
         self._code_iters = []
+        self._logic_iters = []
         self._spec_idx = 0
 
         if stage == "sft":
@@ -806,6 +877,8 @@ class StreamingPackedDataset:
             self._init_math_streams()
         elif stage == "code":
             self._init_code_streams()
+        elif stage == "logic":
+            self._init_logic_streams()
 
     def _is_clean(self, text: str) -> bool:
         low = text.lower()
@@ -846,18 +919,24 @@ class StreamingPackedDataset:
                                 turns.append((u, a))
                     if ok and turns:
                         convs.append(turns)
-        convs.extend(self._build_synthetic_recall_convs(3000))
-        convs.extend(self._build_synthetic_tool_convs(3000))
-        convs.extend(self._build_synthetic_multiturn_chained_convs(2500))
-        convs.extend(self._build_synthetic_cross_turn_inference_convs(2500))
-        rng = np.random.default_rng(20261222)
+        if self.split == "val":
+            convs = [c for i, c in enumerate(convs) if i % 20 == 0]
+            syn_n = 250
+        else:
+            convs = [c for i, c in enumerate(convs) if i % 20 != 0]
+            syn_n = 3000
+        convs.extend(self._build_synthetic_recall_convs(syn_n))
+        convs.extend(self._build_synthetic_tool_convs(syn_n))
+        convs.extend(self._build_synthetic_multiturn_chained_convs(min(syn_n, 2500)))
+        convs.extend(self._build_synthetic_cross_turn_inference_convs(min(syn_n, 2500)))
+        rng = np.random.default_rng(20261222 + self.seed_offset)
         if convs:
             order = rng.permutation(len(convs))
             self._local_convs = [convs[i] for i in order]
-        print(f"  [sft-mix] loaded {len(self._local_convs)} clean Dolly+OpenAssistant+Recall+Tool+Chained+Inference conversations", flush=True)
+        print(f"  [sft-mix:{self.split}] loaded {len(self._local_convs)} clean Dolly+OpenAssistant+Recall+Tool+Chained+Inference conversations", flush=True)
 
     def _build_synthetic_recall_convs(self, n_convs: int = 2000):
-        rng = np.random.default_rng(20261223)
+        rng = np.random.default_rng(20261223 + self.seed_offset)
         # Explicitly excludes Kenji, breeze, Go, Rome, Tiber, Italy, Python, Stella, little-mei
         names = [
             "Alice", "Bruno", "Chloe", "Devon", "Elena", "Felix", "Grace", "Hana",
@@ -927,7 +1006,7 @@ class StreamingPackedDataset:
         return convs
 
     def _build_synthetic_multiturn_chained_convs(self, n_convs: int = 2500):
-        rng = np.random.default_rng(20261227)
+        rng = np.random.default_rng(20261227 + self.seed_offset)
         names = [
             "Hannah", "Daniel", "Sofia", "Mateo", "claire", "Owen", "Nora", "Leo",
             "Aria", "Caleb", "Mila", "Ethan", "Ruby", "Sam", "Iris", "Jude",
@@ -984,7 +1063,7 @@ class StreamingPackedDataset:
         return convs
 
     def _build_synthetic_cross_turn_inference_convs(self, n_convs: int = 2500):
-        rng = np.random.default_rng(20261228)
+        rng = np.random.default_rng(20261228 + self.seed_offset)
         friends = [
             ("Yuki", "green tea", "peanuts", "a peanut butter cookie"),
             ("Marco", "espresso", "shellfish", "shrimp pasta"),
@@ -1007,7 +1086,7 @@ class StreamingPackedDataset:
         convs = []
         for i in range(n_convs):
             if i % 2 == 0:
-                pack_w, item_w, cont_w = items[i % len(items)]
+                pack_w, item_w, cont_w = items[(i // 2) % len(items)]
                 packs = int(rng.integers(3, 10))
                 per_pack = int(rng.integers(8, 25))
                 total = packs * per_pack
@@ -1021,7 +1100,7 @@ class StreamingPackedDataset:
                     (f"If I split those equally into {conts} {cont_w}, how many per {cont_w.rstrip('s')}?", f"<|call:math|>{rem} / {conts}<|end|><|result:math|>{per_cont}<|end|>There are {per_cont} {item_w} per {cont_w.rstrip('s')}."),
                 ]
             else:
-                fname, drink, allergy, snack = friends[i % len(friends)]
+                fname, drink, allergy, snack = friends[(i // 2) % len(friends)]
                 turns = [
                     (f"My friend {fname} loves {drink} and is allergic to {allergy}.", f"Good to know! I'll remember that {fname} loves {drink} and is allergic to {allergy}."),
                     ("We are going to a cafe. What drink should I order for them?", f"You should order {drink} for {fname}."),
@@ -1131,112 +1210,8 @@ class StreamingPackedDataset:
             convs.append(turns)
         return convs
 
-    def _build_synthetic_multiturn_chained_convs(self, n_convs: int = 2500):
-        rng = np.random.default_rng(20261227)
-        names = [
-            "Hannah", "Daniel", "Sofia", "Mateo", "claire", "Owen", "Nora", "Leo",
-            "Aria", "Caleb", "Mila", "Ethan", "Ruby", "Sam", "Iris", "Jude",
-            "Eva", "Miles", "Zoe", "Theo", "Lina", "Hugo", "Tara", "Finn",
-        ]
-        everyday_projects = [
-            ("a bakery inventory app", "Rust"),
-            ("a weather dashboard", "TypeScript"),
-            ("a warehouse tracker", "C++"),
-            ("a recipe organizer", "Python"),
-            ("a budget planner", "Rust"),
-            ("a podcast player", "TypeScript"),
-            ("a habit tracker", "Swift"),
-            ("a garden watering scheduler", "C"),
-            ("a book lending tracker", "Rust"),
-            ("a music playlist tool", "Python"),
-            ("a transit arrival monitor", "Go"),
-            ("a photo tagging utility", "C++"),
-        ]
-        code_pairs = [
-            ("Write a Python function count_vowels(s) to count vowels in a string.", "```python\ndef count_vowels(s: str) -> int:\n    return sum(1 for ch in s.lower() if ch in 'aeiou')\n```"),
-            ("Write a Rust function find_max(nums: &[i32]) -> Option<i32> to find the maximum element.", "```rust\nfn find_max(nums: &[i32]) -> Option<i32> {\n    nums.iter().copied().max()\n}\n```"),
-            ("Write a C function sum_array(const int *arr, int n) to sum all elements.", "```c\nint sum_array(const int *arr, int n) {\n    int total = 0;\n    for (int i = 0; i < n; ++i) total += arr[i];\n    return total;\n}\n```"),
-            ("Write a Python function is_prime(n) to check if n is prime.", "```python\ndef is_prime(n: int) -> bool:\n    if n < 2: return False\n    for i in range(2, int(n ** 0.5) + 1):\n        if n % i == 0: return False\n    return True\n```"),
-        ]
-        convs = []
-        for i in range(n_convs):
-            name = str(names[int(rng.integers(0, len(names)))]).capitalize()
-            proj, lang = everyday_projects[int(rng.integers(0, len(everyday_projects)))]
-            a2, b2 = int(rng.integers(11, 89)), int(rng.integers(4, 39))
-            expr2 = f"{a2} * {b2}"
-            ans2 = a2 * b2
-            total3 = int(rng.integers(36, 120))
-            sold3 = int(rng.integers(6, 24))
-            per3 = int(rng.integers(3, 9))
-            rem3 = (total3 - sold3) // per3 * per3
-            total3 = rem3 + sold3
-            ans3 = rem3 // per3
-            item3 = ["muffins", "books", "apples", "cups", "tickets"][i % 5]
-            q3 = f"A shop has {total3} {item3}, sells {sold3}, and packs the rest into boxes of {per3}. How many boxes?"
-            a4, x4, b4 = int(rng.integers(2, 11)), int(rng.integers(2, 20)), int(rng.integers(3, 25))
-            c4 = a4 * x4 + b4
-            q4 = f"Solve {a4}x + {b4} = {c4} for x."
-            q5, code5 = code_pairs[i % len(code_pairs)]
-            turns = [
-                (f"Hi! My name is {name} and I'm building {proj} in {lang}.", f"Hi {name}! Building {proj} in {lang} sounds awesome. How can I help?"),
-                (f"What is {expr2}?", f"<|call:math|>{expr2}<|end|><|result:math|>{ans2}<|end|>The result of {expr2} is {ans2}."),
-                (q3, f"<|call:math|>{q3}<|end|><|result:math|>{ans3}<|end|>There are {ans3} boxes."),
-                (q4, f"<|call:math|>{q4}<|end|><|result:math|>x = {x4}<|end|>Solving gives x = {x4}."),
-                (q5, f"<|call:code|>{q5}<|end|><|result:code|>{code5}<|end|>Here is the implementation:\n{code5}"),
-                ("What was my name and what project am I building?", f"Your name is {name}, and you're building {proj} in {lang}."),
-            ]
-            convs.append(turns)
-        return convs
-
-    def _build_synthetic_cross_turn_inference_convs(self, n_convs: int = 2500):
-        rng = np.random.default_rng(20261228)
-        friends = [
-            ("Yuki", "green tea", "peanuts", "a peanut butter cookie"),
-            ("Marco", "espresso", "shellfish", "shrimp pasta"),
-            ("Nadia", "chamomile tea", "dairy", "a cheese croissant"),
-            ("Devon", "iced coffee", "tree nuts", "an almond tart"),
-            ("Priya", "mango lassi", "gluten", "a wheat bagel"),
-            ("Soren", "hot chocolate", "strawberries", "a strawberry muffin"),
-            ("Tessa", "matcha latte", "sesame", "a sesame bun"),
-            ("Omar", "mint tea", "eggs", "an egg custard"),
-            ("Rina", "lemonade", "soy", "a soy milk latte"),
-            ("Felix", "apple cider", "walnuts", "a walnut brownie"),
-        ]
-        items = [
-            ("packs", "stickers", "albums"),
-            ("boxes", "muffins", "trays"),
-            ("crates", "apples", "baskets"),
-            ("bags", "marbles", "jars"),
-            ("stacks", "cards", "decks"),
-        ]
-        convs = []
-        for i in range(n_convs):
-            if i % 2 == 0:
-                pack_w, item_w, cont_w = items[i % len(items)]
-                packs = int(rng.integers(3, 10))
-                per_pack = int(rng.integers(8, 25))
-                total = packs * per_pack
-                conts = int(rng.integers(2, 9))
-                rem = ((total - 4) // conts) * conts
-                given = total - rem
-                per_cont = rem // conts
-                turns = [
-                    (f"I have {packs} {pack_w} of {per_pack} {item_w}.", f"Got it — you have {packs} {pack_w} of {per_pack} {item_w}."),
-                    (f"I give {given} to my friend. How many are left?", f"<|call:math|>{packs} * {per_pack} - {given}<|end|><|result:math|>{rem}<|end|>You have {rem} {item_w} left."),
-                    (f"If I split those equally into {conts} {cont_w}, how many per {cont_w.rstrip('s')}?", f"<|call:math|>{rem} / {conts}<|end|><|result:math|>{per_cont}<|end|>There are {per_cont} {item_w} per {cont_w.rstrip('s')}."),
-                ]
-            else:
-                fname, drink, allergy, snack = friends[i % len(friends)]
-                turns = [
-                    (f"My friend {fname} loves {drink} and is allergic to {allergy}.", f"Good to know! I'll remember that {fname} loves {drink} and is allergic to {allergy}."),
-                    ("We are going to a cafe. What drink should I order for them?", f"You should order {drink} for {fname}."),
-                    (f"Should I get them {snack}?", f"No, {fname} is allergic to {allergy}, so avoid {snack}."),
-                ]
-            convs.append(turns)
-        return convs
-
     def _init_math_streams(self):
-        rng = np.random.default_rng(20261225)
+        rng = np.random.default_rng(20261225 + self.seed_offset)
         # 20,000 diverse symbolic expression extraction problems (word problems + direct arith/algebra)
         for i in range(20000):
             kind = i % 7
@@ -1339,6 +1314,129 @@ class StreamingPackedDataset:
                 print(f"  [code-stream] connected {ds_name}", flush=True)
             except Exception as e:
                 print(f"  [code-stream] skipped {ds_name}: {e}", flush=True)
+
+    def _init_logic_streams(self):
+        rng = np.random.default_rng(20261230 + self.seed_offset)
+        # 1. Programmatic FDA Big-9 allergen / negation / Modus Tollens examples in flat MeiLogic DSL
+        big9 = [
+            ("milk", ["cheese_croissant", "butter_scone", "cream_tart"]),
+            ("eggs", ["egg_custard", "brioche_bun", "mayo_sandwich"]),
+            ("fish", ["salmon_roll", "tuna_salad", "anchovy_toast"]),
+            ("shellfish", ["shrimp_pasta", "crab_cake", "lobster_bisque"]),
+            ("tree_nuts", ["almond_tart", "walnut_brownie", "pistachio_gelato"]),
+            ("peanuts", ["peanut_butter_cookie", "satay_skewer", "peanut_brittle"]),
+            ("wheat", ["wheat_bagel", "sourdough_toast", "udon_bowl"]),
+            ("soybeans", ["tofu_stirfry", "soy_latte", "edamame_salad"]),
+            ("sesame", ["sesame_bun", "tahini_wrap", "halva_bar"]),
+        ]
+        people = [
+            "Alice", "Bruno", "Chloe", "Devon", "Elena", "Felix", "Grace", "Hana",
+            "Ivan", "Juno", "Luna", "Marco", "Nadia", "Omar", "Priya", "Quinn",
+        ]
+        safe_foods = ["apple_slice", "rice_cake", "fruit_salad", "mint_tea", "oat_porridge"]
+        props = [
+            ("rained", "ground_wet"),
+            ("power_out", "lights_off"),
+            ("door_locked", "cannot_enter"),
+            ("alarm_set", "siren_rings"),
+            ("oven_on", "kitchen_warm"),
+            ("battery_empty", "device_off"),
+            ("road_closed", "traffic_detoured"),
+            ("pipe_frozen", "no_water"),
+        ]
+        syn_count = 400 if self.split == "val" else 6000
+        syn_logic = []
+        for i in range(syn_count):
+            mode = i % 3
+            if mode == 0:
+                # Positive FDA Big-9 allergen unsafe inference
+                person = str(people[int(rng.integers(0, len(people)))])
+                allergen, foods = big9[int(rng.integers(0, len(big9)))]
+                food = str(foods[int(rng.integers(0, len(foods)))])
+                user = (
+                    f"fact: allergic({person}, {allergen}).\n"
+                    f"fact: contains({food}, {allergen}).\n"
+                    f"rule: unsafe(X, F) :- allergic(X, A), contains(F, A).\n"
+                    f"query: unsafe({person}, {food})?"
+                )
+                ans = f"true ({person} is allergic to {allergen}, and {food} contains {allergen})"
+            elif mode == 1:
+                # Negation / safe food check
+                person = str(people[int(rng.integers(0, len(people)))])
+                allergen, _ = big9[int(rng.integers(0, len(big9)))]
+                food = str(safe_foods[int(rng.integers(0, len(safe_foods)))])
+                user = (
+                    f"fact: allergic({person}, {allergen}).\n"
+                    f"fact: not contains({food}, {allergen}).\n"
+                    f"rule: unsafe(X, F) :- allergic(X, A), contains(F, A).\n"
+                    f"query: unsafe({person}, {food})?"
+                )
+                ans = f"false ({food} does not contain {allergen})"
+            else:
+                # Modus Tollens: (P -> Q), not Q |- not P
+                p_atom, q_atom = props[int(rng.integers(0, len(props)))]
+                user = (
+                    f"rule: {q_atom} :- {p_atom}.\n"
+                    f"fact: not {q_atom}.\n"
+                    f"query: not {p_atom}?"
+                )
+                ans = f"true (by Modus Tollens from {q_atom} :- {p_atom} and not {q_atom})"
+            syn_logic.append([(user, ans)])
+
+        def syn_gen():
+            idx = 0
+            while True:
+                yield syn_logic[idx % len(syn_logic)]
+                idx += 1
+
+        self._logic_iters.append(syn_gen())
+
+        # 2. Stream ungated tasksource/{proofwriter,ruletaker,prontoqa}, gracefully skipping unavailable datasets
+        for ds_name in ("tasksource/proofwriter", "tasksource/ruletaker", "tasksource/prontoqa"):
+            try:
+                ds = self._load_dataset(ds_name, split="train", streaming=True)
+                is_val = self.split == "val"
+
+                def _make_logic_gen(stream_ds, want_val):
+                    for idx, row in enumerate(stream_ds):
+                        if want_val != (idx % 20 == 0):
+                            continue
+                        theory = str(
+                            row.get("theory")
+                            or row.get("context")
+                            or row.get("premise")
+                            or ""
+                        ).strip()
+                        question = str(
+                            row.get("question")
+                            or row.get("hypothesis")
+                            or row.get("query")
+                            or ""
+                        ).strip()
+                        answer = str(
+                            row.get("answer")
+                            or row.get("label")
+                            or ""
+                        ).strip()
+                        if not theory or not question or not answer:
+                            continue
+                        lines = [ln.strip() for ln in theory.replace(".", ".\n").splitlines() if ln.strip()]
+                        dsl_lines = []
+                        for ln in lines[:12]:
+                            low = ln.lower()
+                            if " if " in low or low.startswith("if ") or "implies" in low or "all " in low:
+                                dsl_lines.append(f"rule: {ln}")
+                            else:
+                                dsl_lines.append(f"fact: {ln}")
+                        dsl_lines.append(f"query: {question}")
+                        yield [("\n".join(dsl_lines), answer)]
+
+                self._logic_iters.append(_make_logic_gen(ds, is_val))
+                print(f"  [logic:{self.split}] streaming {ds_name}", flush=True)
+            except Exception as e:
+                print(f"  [logic] skipping {ds_name}: {e}", flush=True)
+
+        print(f"  [logic:{self.split}] initialized {len(self._logic_iters)} logic streams ({len(syn_logic)} synthetic FDA-Big9/MT)", flush=True)
 
     def _next_specialist_seq(self, iters_list):
         while len(self._st_tok_buf) < self.seq_len:
@@ -1457,6 +1555,8 @@ class StreamingPackedDataset:
                 t, m = self._next_specialist_seq(self._math_iters)
             elif self.stage == "code":
                 t, m = self._next_specialist_seq(self._code_iters)
+            elif self.stage == "logic":
+                t, m = self._next_specialist_seq(self._logic_iters)
             else:
                 use_replay = (not force_primary) and (self.replay_ratio > 0.0) and (self._seq_counter % max(1, int(round(1.0 / self.replay_ratio))) == 0)
                 t, m = self._next_fineweb_seq() if use_replay else self._next_smoltalk_seq()
@@ -1525,8 +1625,9 @@ def scheduled_jepa_lambda(step: int, total_steps: int, peak_lambda: float) -> fl
 
 def main():
     ap = argparse.ArgumentParser(description="Train little-mei Looped t2 QAT + LLM-JEPA on CUDA and export MEI1.")
-    ap.add_argument("--stage", default="legacy", choices=["legacy", "pretrain", "sft", "math", "code"])
+    ap.add_argument("--stage", default="legacy", choices=["legacy", "pretrain", "sft", "math", "code", "logic"])
     ap.add_argument("--arch", default="212m", choices=list(ARCH_CONFIGS.keys()))
+    ap.add_argument("--loop-curriculum", action="store_true", help="Progressive loop curriculum stepping 2L -> 4L at 50% steps")
     ap.add_argument("--steps", type=int, default=4000)
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--grad-accum", type=int, default=2)
@@ -1563,7 +1664,8 @@ def main():
     use_bf16 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
     amp_dtype = torch.bfloat16 if use_bf16 else (torch.float16 if torch.cuda.is_available() else torch.float32)
     eff_batch = args.batch_size * args.grad_accum
-    print(f"Stage={args.stage} | Arch={args.arch} | Device={device} | AMP={amp_dtype} | RoPE=10000.0 | JEPA={enable_jepa} (peak={args.jepa_lambda})", flush=True)
+    rope_theta = float(cfg.get("rope_theta", 10000.0))
+    print(f"Stage={args.stage} | Arch={args.arch} | Device={device} | AMP={amp_dtype} | RoPE={rope_theta} | JEPA={enable_jepa} (peak={args.jepa_lambda}) | LoopCurr={args.loop_curriculum}", flush=True)
     print(f"Steps={args.steps} | Batch={args.batch_size}x{args.grad_accum}={eff_batch} | SeqLen={args.seq_len} | LR={args.lr}", flush=True)
 
     trie = CompactTrie.p0_default()
@@ -1634,11 +1736,11 @@ def main():
         saved_cursor = state.get("cursor", None)
         print(f"Resumed at step {start_step} (best_val_loss={best_val_loss:.4f}, cursor={saved_cursor})", flush=True)
 
-    if args.stage in ("pretrain", "sft", "math", "code"):
-        print(f"Building streaming dataset (stage={args.stage}, replay={args.replay_ratio}) and carving {args.val_batches} fixed holdout val batches...", flush=True)
-        train_ds = StreamingPackedDataset(args.seq_len, args.stage, trie, data_dir=data_dir, replay_ratio=args.replay_ratio)
-        fixed_val_batches = [train_ds.next_batch(args.batch_size, args.seq_len, force_primary=True) for _ in range(args.val_batches)]
-        val_ds = None
+    if args.stage in ("pretrain", "sft", "math", "code", "logic"):
+        print(f"Building disjoint streaming train/val datasets (stage={args.stage}, replay={args.replay_ratio}) and carving {args.val_batches} fixed holdout val batches...", flush=True)
+        train_ds = StreamingPackedDataset(args.seq_len, args.stage, trie, data_dir=data_dir, replay_ratio=args.replay_ratio, split="train", seed_offset=0)
+        val_ds = StreamingPackedDataset(args.seq_len, args.stage, trie, data_dir=data_dir, replay_ratio=0.0, split="val", seed_offset=100003)
+        fixed_val_batches = [val_ds.next_batch(args.batch_size, args.seq_len, force_primary=True) for _ in range(args.val_batches)]
     else:
         train_ds = MeisDataset(train_meis, seed=args.seed + start_step)
         if saved_cursor is not None and 0 <= int(saved_cursor) < train_ds.num_seqs:
@@ -1658,11 +1760,11 @@ def main():
     model.train()
     t_start = time.time()
     t_log = t_start
-    warmup = 150 if args.stage in ("sft", "math", "code") else max(1, int((0.03 if args.stage == "pretrain" else 0.05) * args.steps))
+    warmup = 150 if args.stage in ("sft", "math", "code", "logic") else max(1, int((0.03 if args.stage == "pretrain" else 0.05) * args.steps))
     warmup = min(warmup, max(1, args.steps // 5))
     total_toks_processed = 0
     toks_per_step = eff_batch * (args.seq_len - 1)
-    q8_start_step = int(0.85 * args.steps) if args.stage in ("sft", "math", "code") else max(start_step + 1, args.steps - 1000)
+    q8_start_step = int(0.85 * args.steps) if args.stage in ("sft", "math", "code", "logic") else max(start_step + 1, args.steps - 1000)
 
     for step in range(start_step + 1, args.steps + 1):
         if start_step > 0 and args.lr_resume_warmup > 0:
@@ -1687,6 +1789,9 @@ def main():
         else:
             cur_jepa_lambda = scheduled_jepa_lambda(step, args.steps, args.jepa_lambda) if enable_jepa else 0.0
         use_q8_embed = step >= q8_start_step
+        cur_loops = cfg["default_loops"]
+        if args.loop_curriculum and cfg["default_loops"] >= 4:
+            cur_loops = 2 if step <= (args.steps // 2) else cfg["default_loops"]
         optimizer.zero_grad(set_to_none=True)
 
         last_ce = None
@@ -1705,7 +1810,7 @@ def main():
                 ce_w = torch.where(is_call, y_msk * 3.5, ce_w)
 
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-                logits, h = model(x_in, return_hidden=True, q8_embed=use_q8_embed)
+                logits, h = model(x_in, loops=cur_loops, return_hidden=True, q8_embed=use_q8_embed)
                 ce_per_tok = F.cross_entropy(logits.reshape(-1, cfg["vocab_size"]), y_tgt.reshape(-1), reduction="none")
                 loss_ce = (ce_per_tok * ce_w.reshape(-1)).sum() / ce_w.sum().clamp(min=1.0)
 
