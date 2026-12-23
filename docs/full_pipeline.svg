@@ -1,0 +1,263 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1220" viewBox="0 0 1440 1220" role="img" aria-label="little-stack and little-mei end-to-end architecture pipeline">
+  <defs>
+    <filter id="shadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#3d2f4a" flood-opacity="0.06"/>
+    </filter>
+    <marker id="arr-pink" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#e0679a"/>
+    </marker>
+    <marker id="arr-violet" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#8b6fd6"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d9a126"/>
+    </marker>
+    <style>
+      .sans { font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; fill: #3d2f4a; }
+      .muted { font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; fill: #6d5c7d; }
+      .mono { font-family: "Cascadia Code", "Consolas", "SFMono-Regular", Menlo, monospace; font-variant-ligatures: none; fill: #3d2f4a; }
+      .title { font-size: 24px; font-weight: 700; letter-spacing: -0.3px; }
+      .subtitle { font-size: 13.2px; font-weight: 400; }
+      .sec-label { font-size: 11.2px; font-weight: 700; letter-spacing: 0.7px; }
+      .card-title { font-size: 15.2px; font-weight: 700; }
+      .card-sub { font-size: 12px; font-weight: 500; }
+      .card-code { font-size: 11px; font-weight: 500; fill: #6d5c7d; }
+      .art-title { font-size: 14px; font-weight: 700; }
+      .art-sub { font-size: 11.5px; font-weight: 500; fill: #5b4b6b; }
+      .badge-txt { font-size: 10.5px; font-weight: 600; }
+      .edge-lbl { font-size: 10.2px; font-weight: 600; }
+      .legend-txt { font-size: 11.5px; font-weight: 500; fill: #5b4b6b; }
+    </style>
+  </defs>
+
+  <!-- Canvas & outer frame -->
+  <rect x="0" y="0" width="1440" height="1220" fill="#fffdfe"/>
+  <rect x="18" y="16" width="1404" height="1188" rx="22" fill="#fffdfe" stroke="#8b6fd6" stroke-width="1.8" stroke-opacity="0.5" stroke-dasharray="8 5"/>
+
+  <!-- Header -->
+  <text x="720" y="54" text-anchor="middle" class="sans title">little-stack + little-mei — End-to-End Pipeline</text>
+  <text x="720" y="76" text-anchor="middle" class="muted subtitle">Dataset synthesis, Zero-BPE tokenization, BF16/Vulkan QAT + JEPA training, MEI1 cartridges, and zero-overlap native inference</text>
+  <rect x="1134" y="32" width="256" height="26" rx="13" fill="#fdf2f7" stroke="#e0679a" stroke-width="1.2" stroke-opacity="0.7"/>
+  <text x="1262" y="49" text-anchor="middle" class="sans badge-txt" style="fill:#c0467a;">&lt;= 100 MiB RSS · 2.125 bpw · Zero Python</text>
+
+  <!-- ==================== STAGE 1: DATASET RETRIEVAL & SYNTHESIS ==================== -->
+  <text x="52" y="114" class="sans sec-label" style="fill:#8b6fd6;">STAGE 1 · DATASET RETRIEVAL &amp; SYNTHESIS</text>
+
+  <!-- HuggingFace Hub (Violet - External) -->
+  <rect x="52" y="124" width="644" height="106" rx="16" fill="#f5f2fd" stroke="#8b6fd6" stroke-width="2" filter="url(#shadow)"/>
+  <text x="72" y="152" class="sans card-title">HuggingFace Hub</text>
+  <rect x="582" y="135" width="96" height="22" rx="11" fill="#e6defa"/>
+  <text x="630" y="149.5" text-anchor="middle" class="sans badge-txt" style="fill:#6c52b8;">external host</text>
+  <text x="72" y="177" class="sans card-sub">Chat &amp; Web: FineWeb-Edu, SmolTalk, Dolly-15k, OASST1</text>
+  <text x="72" y="197" class="sans card-sub">Math &amp; Code: GSM8K, MetaMathQA, NuminaMath, Magicoder, CodeAlpaca</text>
+  <text x="72" y="217" class="mono card-code">the-stack-smol · streaming fetch, quality filtering &amp; domain mixing</text>
+
+  <!-- Programmatic Exact Generators (Pink - Project) -->
+  <rect x="744" y="124" width="644" height="106" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="764" y="152" class="sans card-title">Programmatic Exact Generators</text>
+  <rect x="1262" y="135" width="108" height="22" rx="11" fill="#fadce9"/>
+  <text x="1316" y="149.5" text-anchor="middle" class="sans badge-txt" style="fill:#c0467a;">deterministic</text>
+  <text x="764" y="177" class="sans card-sub">Arithmetic, Linear Algebra, Word-Problem -&gt; Symbolic Expr</text>
+  <text x="764" y="197" class="sans card-sub">Multi-turn Entity Recall &amp; Cartridge Routing Tag Supervision</text>
+  <text x="764" y="217" class="mono card-code">100% verified ground-truth targets · zero synthetic label drift</text>
+
+  <!-- ==================== STAGE 2: TOKENIZATION (ZERO-BPE) ==================== -->
+  <text x="52" y="274" class="sans sec-label" style="fill:#e0679a;">STAGE 2 · TOKENIZATION (ZERO-BPE)</text>
+  <text x="1036" y="274" class="sans sec-label" style="fill:#b98316;">PACKED DATA ARTIFACT</text>
+
+  <!-- mei-core P0 + mei-blt (Pink) -->
+  <rect x="52" y="284" width="916" height="106" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="72" y="312" class="mono card-title">mei-core P0 2K CompactTrie  +  mei-blt</text>
+  <rect x="854" y="295" width="96" height="22" rx="11" fill="#fadce9"/>
+  <text x="902" y="309.5" text-anchor="middle" class="sans badge-txt" style="fill:#c0467a;">V = 2,048</text>
+  <text x="72" y="337" class="sans card-sub">Exact byte round-trip · atomic digits 0–9 · zero BPE merge table overhead</text>
+  <text x="72" y="357" class="mono card-code" style="fill:#3d2f4a;">Routing tokens: &lt;|call:math|&gt;  &lt;|call:code|&gt;  &lt;|result:*|&gt;</text>
+  <text x="72" y="377" class="mono card-code">mei-blt: BLT entropy-based dynamic byte patcher crate</text>
+
+  <!-- MEIS Packed Shards (Amber - Artifact) -->
+  <rect x="1036" y="284" width="352" height="106" rx="16" fill="#fefaf0" stroke="#e8b84a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="1056" y="312" class="mono art-title">MEIS Packed Shards</text>
+  <rect x="1294" y="295" width="76" height="22" rx="11" fill="#fae9bd"/>
+  <text x="1332" y="309.5" text-anchor="middle" class="sans badge-txt" style="fill:#9c6d0d;">artifact</text>
+  <text x="1056" y="338" class="sans art-sub">Streamed Token Buffers &amp; Shards</text>
+  <text x="1056" y="358" class="mono card-code">uint16 P0 token IDs · CRC32</text>
+  <text x="1056" y="376" class="mono card-code">mmap-ready · zero-copy stream</text>
+
+  <!-- Stage 1 -> Stage 2 Connectors -->
+  <line x1="374" y1="230" x2="374" y2="281" stroke="#8b6fd6" stroke-width="2" marker-end="url(#arr-violet)"/>
+  <rect x="330" y="244" width="88" height="20" rx="10" fill="#f5f2fd" stroke="#8b6fd6" stroke-width="1.1"/>
+  <text x="374" y="257.5" text-anchor="middle" class="sans edge-lbl" style="fill:#6c52b8;">raw streams</text>
+
+  <line x1="840" y1="230" x2="840" y2="281" stroke="#e0679a" stroke-width="2" marker-end="url(#arr-pink)"/>
+  <rect x="794" y="244" width="92" height="20" rx="10" fill="#fdf2f7" stroke="#e0679a" stroke-width="1.1"/>
+  <text x="840" y="257.5" text-anchor="middle" class="sans edge-lbl" style="fill:#c0467a;">exact pairs</text>
+
+  <!-- Stage 2 -> MEIS Connector -->
+  <line x1="968" y1="337" x2="1033" y2="337" stroke="#d9a126" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-amber)"/>
+  <rect x="974" y="311" width="54" height="19" rx="9.5" fill="#fefaf0" stroke="#e8b84a" stroke-width="1.1"/>
+  <text x="1001" y="324" text-anchor="middle" class="sans edge-lbl" style="fill:#9c6d0d;">writes</text>
+
+  <!-- ==================== STAGE 3: TRAINING & QAT (TWO PATHS) ==================== -->
+  <text x="52" y="438" class="sans sec-label" style="fill:#e0679a;">STAGE 3 · TRAINING &amp; QAT (TWO PATHS)</text>
+
+  <!-- Colab A100 BF16 Trainer (Violet/Pink hybrid - External GPU running project script) -->
+  <rect x="52" y="448" width="644" height="124" rx="16" fill="#f5f2fd" stroke="#8b6fd6" stroke-width="2" filter="url(#shadow)"/>
+  <text x="72" y="476" class="sans card-title">Colab A100 BF16 Trainer  <tspan class="mono" style="font-size:13px;fill:#6c52b8;">(train_mei_cuda.py)</tspan></text>
+  <rect x="568" y="459" width="110" height="22" rx="11" fill="#e6defa"/>
+  <text x="623" y="473.5" text-anchor="middle" class="sans badge-txt" style="fill:#6c52b8;">A100 · 42k tok/s</text>
+  <text x="72" y="502" class="sans card-sub">212M Looped t2 QAT (1+6+1 layers x 2 loops = 14 eff., MQA n_kv=1, half-split RoPE)</text>
+  <text x="72" y="523" class="sans card-sub">JEPA Latent Objective: <tspan class="mono" style="font-size:11.5px;">jepa_loss, h_{t+1} = norm_loop(x) + x_orig</tspan></text>
+  <text x="72" y="544" class="mono card-code">Q8 Embed STE · BF16 mixed precision · cosine schedule</text>
+  <text x="72" y="562" class="mono card-code">Produces base + specialist checkpoints (chat / math / code)</text>
+
+  <!-- Local Native Trainer (Pink - Project) -->
+  <rect x="744" y="448" width="644" height="124" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="764" y="476" class="sans card-title">Local Native Trainer  <tspan class="mono" style="font-size:13px;fill:#c0467a;">(mei-train Rust + little-vk)</tspan></text>
+  <rect x="1244" y="459" width="126" height="22" rx="11" fill="#fadce9"/>
+  <text x="1307" y="473.5" text-anchor="middle" class="sans badge-txt" style="fill:#c0467a;">&lt; 1 GB VRAM</text>
+  <text x="764" y="502" class="sans card-sub">Vulkan 1.3 <tspan class="mono" style="font-size:11.5px;">lion_slim</tspan> (1.031 B/param) + <tspan class="mono" style="font-size:11.5px;">t2_qat_quant.comp</tspan> SPIR-V</text>
+  <text x="764" y="523" class="sans card-sub">Device-resident vkstep · zero PyTorch · &lt; 100 MiB host RSS</text>
+  <text x="764" y="544" class="mono card-code">crates/mei-train · little-vk · deterministic native QAT</text>
+  <text x="764" y="562" class="mono card-code">On-device fine-tuning &amp; cartridge specialization</text>
+
+  <!-- MEIS -> Stage 3 Connectors (dashed amber, clean bus at y=416) -->
+  <path d="M 1212 390 L 1212 416 L 540 416 L 540 445" fill="none" stroke="#d9a126" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-amber)"/>
+  <line x1="1212" y1="416" x2="1212" y2="445" stroke="#d9a126" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-amber)"/>
+  <rect x="854" y="405" width="110" height="20" rx="10" fill="#fefaf0" stroke="#e8b84a" stroke-width="1.1"/>
+  <text x="909" y="418.5" text-anchor="middle" class="sans edge-lbl" style="fill:#9c6d0d;">reads MEIS shards</text>
+
+  <!-- ==================== ARTIFACT BRIDGE: CHECKPOINTS -> EXPORTER -> MEI1 ==================== -->
+  <text x="52" y="616" class="sans sec-label" style="fill:#b98316;">CHECKPOINTS &amp; CARTRIDGE EXPORT</text>
+
+  <!-- ckpt_*.pt / MCHK1 (Amber) -->
+  <rect x="52" y="626" width="352" height="84" rx="16" fill="#fefaf0" stroke="#e8b84a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="72" y="654" class="mono art-title">ckpt_*.pt  /  MCHK1</text>
+  <rect x="312" y="637" width="74" height="22" rx="11" fill="#fae9bd"/>
+  <text x="349" y="651.5" text-anchor="middle" class="sans badge-txt" style="fill:#9c6d0d;">artifact</text>
+  <text x="72" y="678" class="sans art-sub">Training Checkpoints (CUDA / Native)</text>
+  <text x="72" y="698" class="mono card-code">latent weights + QAT scale factors</text>
+
+  <!-- Bit-Exact Exporter (Pink) -->
+  <rect x="468" y="626" width="336" height="84" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="488" y="654" class="sans card-title">Bit-Exact Exporter</text>
+  <rect x="706" y="637" width="80" height="22" rx="11" fill="#fadce9"/>
+  <text x="746" y="651.5" text-anchor="middle" class="sans badge-txt" style="fill:#c0467a;">pack + CRC</text>
+  <text x="488" y="678" class="sans card-sub">Packs t2 ternary weights &amp; Q8 embeds</text>
+  <text x="488" y="698" class="mono card-code">2.125 bpw · deterministic bit-exact</text>
+
+  <!-- MEI1 Cartridges (Amber) -->
+  <rect x="868" y="626" width="520" height="84" rx="16" fill="#fefaf0" stroke="#e8b84a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="888" y="654" class="mono art-title">MEI1 Cartridges (.mei)</text>
+  <rect x="1256" y="637" width="114" height="22" rx="11" fill="#fae9bd"/>
+  <text x="1313" y="651.5" text-anchor="middle" class="sans badge-txt" style="fill:#9c6d0d;">56.35 MB each</text>
+  <text x="888" y="678" class="mono card-code" style="fill:#3d2f4a;">chat_212m.mei · math_212m.mei · code_212m.mei</text>
+  <text x="888" y="698" class="mono card-code">2.125 bpw · CRC32 verified · zero-copy mmap layout</text>
+
+  <!-- Stage 3 -> Checkpoints Connectors -->
+  <line x1="296" y1="572" x2="296" y2="623" stroke="#d9a126" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-amber)"/>
+  <path d="M 920 572 L 920 596 L 364 596 L 364 623" fill="none" stroke="#d9a126" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-amber)"/>
+  <rect x="580" y="585" width="96" height="20" rx="10" fill="#fefaf0" stroke="#e8b84a" stroke-width="1.1"/>
+  <text x="628" y="598.5" text-anchor="middle" class="sans edge-lbl" style="fill:#9c6d0d;">writes ckpt</text>
+
+  <!-- ckpt -> Exporter -> MEI1 Connectors -->
+  <line x1="404" y1="668" x2="465" y2="668" stroke="#d9a126" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-amber)"/>
+  <rect x="411" y="643" width="48" height="19" rx="9.5" fill="#fefaf0" stroke="#e8b84a" stroke-width="1.1"/>
+  <text x="435" y="656" text-anchor="middle" class="sans edge-lbl" style="fill:#9c6d0d;">reads</text>
+
+  <line x1="804" y1="668" x2="865" y2="668" stroke="#d9a126" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-amber)"/>
+  <rect x="809" y="643" width="52" height="19" rx="9.5" fill="#fefaf0" stroke="#e8b84a" stroke-width="1.1"/>
+  <text x="835" y="656" text-anchor="middle" class="sans edge-lbl" style="fill:#9c6d0d;">writes</text>
+
+  <!-- ==================== STAGE 4: ZERO-OVERLAP CARTRIDGE ROUTING & MEMORY ==================== -->
+  <text x="52" y="766" class="sans sec-label" style="fill:#e0679a;">STAGE 4 · ZERO-OVERLAP CARTRIDGE ROUTING &amp; MEMORY (mei-runtime)</text>
+
+  <!-- ChatSession Zero-Overlap mmap Swapper (Pink) -->
+  <rect x="52" y="776" width="648" height="114" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="72" y="804" class="sans card-title">ChatSession Zero-Overlap mmap Swapper</text>
+  <rect x="540" y="787" width="142" height="22" rx="11" fill="#fadce9"/>
+  <text x="611" y="801.5" text-anchor="middle" class="sans badge-txt" style="fill:#c0467a;">66–70 MiB Peak RSS</text>
+  <text x="72" y="830" class="sans card-sub">Drops <tspan class="mono" style="font-size:11.5px;">chat.mei</tspan> before mapping <tspan class="mono" style="font-size:11.5px;">math.mei</tspan> / <tspan class="mono" style="font-size:11.5px;">code.mei</tspan> (&lt;= 100 MiB hard ceiling)</text>
+  <text x="72" y="852" class="sans card-sub">Retains <tspan class="mono" style="font-size:11.5px;">KvCache</tspan> + <tspan class="mono" style="font-size:11.5px;">CpuScratch</tspan> across swaps for seamless multi-turn state</text>
+  <text x="72" y="874" class="mono card-code">crates/mei-runtime · strict single-cartridge residency · zero page-fault overlap</text>
+
+  <!-- Two-Tier Symbolic Math Pipeline (Pink) -->
+  <rect x="756" y="776" width="632" height="114" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="776" y="804" class="sans card-title">Two-Tier Symbolic Math Pipeline</text>
+  <rect x="1282" y="787" width="88" height="22" rx="11" fill="#fadce9"/>
+  <text x="1326" y="801.5" text-anchor="middle" class="sans badge-txt" style="fill:#c0467a;">exact eval</text>
+  <text x="776" y="830" class="sans card-sub">Tier 1: <tspan class="mono" style="font-size:11.5px;">evaluate_math_expr</tspan> (Rust deterministic solver for direct expressions)</text>
+  <text x="776" y="852" class="sans card-sub">Tier 2: <tspan class="mono" style="font-size:11.5px;">math.mei</tspan> word-problem -&gt; symbolic expr -&gt; Rust exact eval</text>
+  <text x="776" y="874" class="mono card-code">&lt;|call:math|&gt; ... &lt;|result:math|&gt; · zero arithmetic hallucination</text>
+
+  <!-- MEI1 -> ChatSession Connector (dashed amber) -->
+  <path d="M 1128 710 L 1128 742 L 560 742 L 560 773" fill="none" stroke="#d9a126" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-amber)"/>
+  <rect x="694" y="731" width="150" height="20" rx="10" fill="#fefaf0" stroke="#e8b84a" stroke-width="1.1"/>
+  <text x="769" y="744.5" text-anchor="middle" class="sans edge-lbl" style="fill:#9c6d0d;">zero-overlap mmap read</text>
+
+  <!-- ChatSession <-> Two-Tier Symbolic Math Pipeline (two-way pink) -->
+  <line x1="703" y1="833" x2="753" y2="833" stroke="#e0679a" stroke-width="2" marker-start="url(#arr-pink)" marker-end="url(#arr-pink)"/>
+  <rect x="703" y="805" width="50" height="19" rx="9.5" fill="#fdf2f7" stroke="#e0679a" stroke-width="1.1"/>
+  <text x="728" y="818" text-anchor="middle" class="sans edge-lbl" style="fill:#c0467a;">route</text>
+
+  <!-- ==================== STAGE 5: GENERATION & DECODING (ZERO-PYTHON NATIVE STACK) ==================== -->
+  <text x="52" y="942" class="sans sec-label" style="fill:#e0679a;">STAGE 5 · GENERATION &amp; DECODING (ZERO-PYTHON NATIVE STACK)</text>
+  <text x="1126" y="942" class="sans sec-label" style="fill:#8b6fd6;">USER INTERFACE</text>
+
+  <!-- Autoregressive P0 2K Decode (Pink) -->
+  <rect x="52" y="952" width="464" height="126" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="72" y="980" class="sans card-title">Autoregressive P0 2K Decode</text>
+  <rect x="424" y="963" width="74" height="22" rx="11" fill="#fadce9"/>
+  <text x="461" y="977.5" text-anchor="middle" class="sans badge-txt" style="fill:#c0467a;">AR decode</text>
+  <text x="72" y="1006" class="sans card-sub">Standard autoregressive P0 token decode at inference</text>
+  <text x="72" y="1028" class="sans card-sub" style="fill:#6d5c7d;">Note: Latent JEPA is used in training + looped residual</text>
+  <text x="72" y="1046" class="sans card-sub" style="fill:#6d5c7d;">refinement; inference runs pure AR token decoding</text>
+  <text x="72" y="1066" class="mono card-code">greedy / top-k / top-p · KV-cached</text>
+
+  <!-- Native Compute Stack (Pink) -->
+  <rect x="556" y="952" width="528" height="126" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="576" y="980" class="mono card-title">little-gemm · little-vk · little-infer</text>
+  <rect x="942" y="963" width="124" height="22" rx="11" fill="#fadce9"/>
+  <text x="1004" y="977.5" text-anchor="middle" class="sans badge-txt" style="fill:#c0467a;">180–200 tok/s CPU</text>
+  <text x="576" y="1006" class="sans card-sub"><tspan class="mono" style="font-size:11.5px;">little-gemm</tspan>: C AVX2+FMA t2/q8 GEMM · prefill chunk=64 · Q8 KV attn</text>
+  <text x="576" y="1028" class="sans card-sub"><tspan class="mono" style="font-size:11.5px;">little-vk</tspan>: Vulkan 1.3 compute backend (40 SPIR-V shaders)</text>
+  <text x="576" y="1050" class="sans card-sub"><tspan class="mono" style="font-size:11.5px;">little-infer</tspan>: 0-dep Rust inference engine</text>
+  <text x="576" y="1068" class="mono card-code">zero Python · zero PyTorch · single native binary</text>
+
+  <!-- User CLI (Violet - External) -->
+  <rect x="1126" y="952" width="262" height="126" rx="16" fill="#f5f2fd" stroke="#8b6fd6" stroke-width="2" filter="url(#shadow)"/>
+  <text x="1146" y="980" class="sans card-title">User CLI</text>
+  <rect x="1296" y="963" width="74" height="22" rx="11" fill="#e6defa"/>
+  <text x="1333" y="977.5" text-anchor="middle" class="sans badge-txt" style="fill:#6c52b8;">host CLI</text>
+  <text x="1146" y="1008" class="sans card-sub">Interactive prompt &amp; stream</text>
+  <text x="1146" y="1030" class="sans card-sub">Multi-turn chat, math &amp; code</text>
+  <text x="1146" y="1062" class="mono card-code">mei-cli · local offline UX</text>
+
+  <!-- Stage 4 -> Stage 5 Connectors -->
+  <line x1="476" y1="893" x2="476" y2="949" stroke="#e0679a" stroke-width="2" marker-start="url(#arr-pink)" marker-end="url(#arr-pink)"/>
+  <rect x="490" y="910" width="118" height="20" rx="10" fill="#fdf2f7" stroke="#e0679a" stroke-width="1.1"/>
+  <text x="549" y="923.5" text-anchor="middle" class="sans edge-lbl" style="fill:#c0467a;">session / decode</text>
+
+  <!-- Stage 5 Horizontal Connectors (two-way) -->
+  <line x1="519" y1="1015" x2="553" y2="1015" stroke="#e0679a" stroke-width="2" marker-start="url(#arr-pink)" marker-end="url(#arr-pink)"/>
+  <line x1="1087" y1="1015" x2="1123" y2="1015" stroke="#8b6fd6" stroke-width="2" marker-start="url(#arr-violet)" marker-end="url(#arr-violet)"/>
+  <rect x="1085" y="986" width="40" height="19" rx="9.5" fill="#f5f2fd" stroke="#8b6fd6" stroke-width="1.1"/>
+  <text x="1105" y="999" text-anchor="middle" class="sans edge-lbl" style="fill:#6c52b8;">I/O</text>
+
+  <!-- ==================== LEGEND ==================== -->
+  <rect x="52" y="1116" width="1336" height="58" rx="14" fill="#faf8fc" stroke="#e3dceb" stroke-width="1.2"/>
+
+  <rect x="82" y="1136" width="18" height="18" rx="5" fill="#fdf2f7" stroke="#e0679a" stroke-width="1.8"/>
+  <text x="108" y="1149.5" class="sans legend-txt">little-stack / little-mei module</text>
+
+  <rect x="336" y="1136" width="18" height="18" rx="5" fill="#f5f2fd" stroke="#8b6fd6" stroke-width="1.8"/>
+  <text x="362" y="1149.5" class="sans legend-txt">External / Host system</text>
+
+  <rect x="556" y="1136" width="18" height="18" rx="5" fill="#fefaf0" stroke="#e8b84a" stroke-width="1.8"/>
+  <text x="582" y="1149.5" class="sans legend-txt">File / Artifact (.mei, MEIS, ckpt, MCHK1)</text>
+
+  <line x1="876" y1="1145" x2="924" y2="1145" stroke="#e0679a" stroke-width="2" marker-start="url(#arr-pink)" marker-end="url(#arr-pink)"/>
+  <text x="936" y="1149.5" class="sans legend-txt">Request / Reply</text>
+
+  <line x1="1080" y1="1145" x2="1128" y2="1145" stroke="#d9a126" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-amber)"/>
+  <text x="1140" y="1149.5" class="sans legend-txt">File Read / Write (mmap)</text>
+</svg>
