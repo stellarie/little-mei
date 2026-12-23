@@ -836,40 +836,41 @@ class StreamingPackedDataset:
                                 turns.append((u, a))
                     if ok and turns:
                         convs.append(turns)
-        convs.extend(self._build_synthetic_recall_convs(800))
+        convs.extend(self._build_synthetic_recall_convs(2000))
+        convs.extend(self._build_synthetic_tool_convs(800))
         rng = np.random.default_rng(20261222)
         if convs:
             order = rng.permutation(len(convs))
             self._local_convs = [convs[i] for i in order]
-        print(f"  [sft-mix] loaded {len(self._local_convs)} clean Dolly+OpenAssistant+Recall conversations", flush=True)
+        print(f"  [sft-mix] loaded {len(self._local_convs)} clean Dolly+OpenAssistant+Recall+Tool conversations", flush=True)
 
-    def _build_synthetic_recall_convs(self, n_convs: int = 800):
+    def _build_synthetic_recall_convs(self, n_convs: int = 2000):
         rng = np.random.default_rng(20261223)
+        # Explicitly excludes Kenji, breeze, Go, Rome, Tiber, Italy, Python, Stella, little-mei
         names = [
             "Alice", "Bruno", "Chloe", "Devon", "Elena", "Felix", "Grace", "Hana",
-            "Ivan", "Juno", "Kenji", "Luna", "Marco", "Nadia", "Omar", "Priya",
-            "Quinn", "Rina", "Soren", "Tessa", "Uma", "Victor", "Wendy", "Xavier",
-            "Yuki", "Zara", "Liam", "Maya", "Noah", "Sora", "Kira", "Theo",
+            "Ivan", "Juno", "Luna", "Marco", "Nadia", "Omar", "Priya", "Quinn",
+            "Rina", "Soren", "Tessa", "Uma", "Victor", "Wendy", "Xavier", "Yuki",
+            "Zara", "Liam", "Maya", "Noah", "Sora", "Kira", "Theo", "Mina",
         ]
         projects = [
             ("kestrel-db", "a lightweight embedded key-value store", "Rust"),
             ("photon-ui", "a fast desktop UI toolkit", "TypeScript"),
             ("velox-sim", "a physics particle simulator", "C++"),
             ("aurora-audio", "a low-latency synth engine", "Rust"),
-            ("meridian-gis", "an offline vector map renderer", "Go"),
             ("nebula-pack", "a binary archive compressor", "C"),
             ("solstice-lang", "a tiny bytecode scripting language", "Rust"),
-            ("cobalt-net", "an async HTTP/3 proxy", "Go"),
-            ("prism-img", "a batch image converter", "Python"),
             ("quartz-sched", "a deterministic task scheduler", "Rust"),
             ("lumen-ray", "a CPU path tracer", "C++"),
-            ("harbor-sync", "a local-first file sync daemon", "Go"),
+            ("cinder-vm", "a register-based virtual machine", "C"),
+            ("drift-mesh", "a 3D triangle mesh decimation tool", "C++"),
+            ("ember-log", "an append-only structured logger", "Rust"),
+            ("prism-shader", "a WebGPU compute shader playground", "TypeScript"),
         ]
         geo_facts = [
             ("France", "Paris", "the Seine"),
             ("Egypt", "Cairo", "the Nile"),
             ("England", "London", "the Thames"),
-            ("Italy", "Rome", "the Tiber"),
             ("Austria", "Vienna", "the Danube"),
             ("Germany", "Berlin", "the Spree"),
             ("Japan", "Tokyo", "the Sumida"),
@@ -878,6 +879,7 @@ class StreamingPackedDataset:
             ("Hungary", "Budapest", "the Danube"),
             ("Poland", "Warsaw", "the Vistula"),
             ("Ireland", "Dublin", "the Liffey"),
+            ("Spain", "Madrid", "the Manzanares"),
         ]
         cs_qa = [
             ("What is a hash map?", "A hash map is a data structure that maps keys to values using a hash function, providing O(1) average-time lookup, insertion, and deletion."),
@@ -891,8 +893,8 @@ class StreamingPackedDataset:
             ("Give me a short tip for learning Rust.", "Start by reading the compiler's borrow-checker errors carefully—they usually tell you the exact lifetime or ownership fix needed."),
             ("Give me a short tip for writing faster Rust code.", "Avoid unnecessary heap allocations in hot loops by reusing buffers and passing slices (&[T]) instead of cloning Vecs."),
             ("Give me a short tip for debugging C++.", "Compile with AddressSanitizer (-fsanitize=address,undefined) early to catch out-of-bounds accesses and use-after-free bugs immediately."),
-            ("Give me a short tip for writing clean Python.", "Use type hints, keep functions small and single-purpose, and prefer list comprehensions or generators over deeply nested loops."),
-            ("Give me a short tip for learning Go.", "Embrace small interfaces, handle every error explicitly, and use channels only when coordinating ownership between goroutines."),
+            ("Give me a short tip for writing clean TypeScript.", "Enable strict mode in tsconfig.json and prefer discriminated unions over optional fields for state machines."),
+            ("Give me a short tip for learning C.", "Always track buffer lengths explicitly, check every allocation and return code, and run under Valgrind or ASan."),
         ]
         convs = []
         for _ in range(n_convs):
@@ -909,6 +911,44 @@ class StreamingPackedDataset:
                 ("Wait, do you remember my name and what project I'm working on?", f"Yes! Your name is {name}, and you're working on {proj} ({desc}) in {lang}."),
                 ("Can you briefly summarize what we talked about, then say goodbye?", f"Sure, {name}! We introduced your {lang} project {proj}, reviewed {cs_q.lower().rstrip('?')}, noted that {capital} ({river}) is the capital of {country}, and shared a quick coding tip. Good luck with {proj}, and goodbye!"),
             ]
+            convs.append(turns)
+        return convs
+
+    def _build_synthetic_tool_convs(self, n_convs: int = 800):
+        rng = np.random.default_rng(20261224)
+        convs = []
+        for i in range(n_convs):
+            kind = i % 3
+            if kind == 0:
+                a = int(rng.integers(12, 95))
+                b = int(rng.integers(3, 29))
+                c = int(rng.integers(5, 80))
+                expr = f"{a} * {b} + {c}"
+                ans = a * b + c
+                turns = [
+                    (f"Compute {expr}.", f"<|call:math|>{expr}<|end|><|result:math|>{ans}<|end|>The result of {expr} is {ans}."),
+                    ("Thanks! What is a prime number?", "A prime number is an integer greater than 1 that has no positive divisors other than 1 and itself."),
+                ]
+            elif kind == 1:
+                a = int(rng.integers(2, 12))
+                x = int(rng.integers(2, 25))
+                b = int(rng.integers(1, 30))
+                c = a * x + b
+                expr = f"solve: {a}x + {b} = {c}"
+                turns = [
+                    (f"Can you solve {a}x + {b} = {c} for x?", f"<|call:math|>{expr}<|end|><|result:math|>x = {x}<|end|>Solving {a}x + {b} = {c} gives x = {x}."),
+                ]
+            else:
+                snippets = [
+                    ("Write a one-line Rust check for an even integer n.", "fn is_even(n: i64) -> bool { n % 2 == 0 }", "Here is a concise Rust helper: `fn is_even(n: i64) -> bool { n % 2 == 0 }`."),
+                    ("Write a Rust function to clamp x between lo and hi.", "fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 { x.max(lo).min(hi) }", "You can write: `fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 { x.max(lo).min(hi) }`."),
+                    ("How do I sum a slice of i32 in Rust?", "let total: i32 = nums.iter().sum();", "Use the iterator `sum` method: `let total: i32 = nums.iter().sum();`."),
+                ]
+                q, code, expl = snippets[int(rng.integers(0, len(snippets)))]
+                turns = [
+                    (q, f"<|call:code|>{code}<|end|><|result:code|>ok<|end|>{expl}"),
+                    ("Thanks, have a great day!", "You're welcome! Have a great day!"),
+                ]
             convs.append(turns)
         return convs
 
