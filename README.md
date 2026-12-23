@@ -19,9 +19,11 @@ English · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) ·
 It combines two parts:
 
 - **Rust workspace + native kernels (`little-mei`).** Runs one `mmap`-mapped `.mei` cartridge at a time under a `<= 100 MB` resident RAM ceiling using `little-gemm` (`t2`/`q8`) C kernels on CPU and `little-vk` (Vulkan 1.3 SPIR-V) on GPU.
-- **Swappable `.mei` specialist cartridges.** Independent domain models (`chat.mei`, `math.mei`, `code.mei`, `arch.mei`) with per-specialist 2,048-token compact tries or BLT entropy patches, routed over `<|call:name|>` tags.
+- **Swappable `.mei` specialist cartridges.** Independent domain models (`chat.mei`, `math.mei`, `code.mei`, `logic.mei`, `arch.mei`) with per-specialist 2,048-token compact tries or BLT entropy patches, routed over `<|call:name|>` tags with zero-overlap `mmap` swapping.
 
-You chat with `chat.mei` as the front door, and the orchestrator swaps in specialist cartridges or tools on demand ♡
+You chat with `chat.mei` as the front door, and the orchestrator swaps in specialist cartridges or deterministic verifiers on demand ♡
+
+<p align="center"><img src="docs/full_pipeline.png" alt="End-to-end little-stack and little-mei pipeline from dataset retrieval and training through zero-overlap cartridge routing and native CPU or Vulkan decoding." width="860"></p>
 
 <p align="center"><img src="docs/architecture.png" alt="Architecture of little-mei showing the native orchestrator at the top, a 100 MB resident RAM box containing L1 circular KV, L2 summary state, one active mmap-mapped .mei cartridge, and little-gemm C kernels in the middle, and on-disk specialist cartridges chat.mei, math.mei, code.mei, arch.mei, plus tools and L3 external memory at the bottom." width="860"></p>
 
@@ -63,6 +65,37 @@ Each `.mei` cartridge pairs a compact 2,048-token longest-match trie (`<= 512 Ki
 | `P1–P3` | `18.75M` POC (`dense -> loops -> t2 QAT`) | Loops beat 1-loop baseline; `<= 10%` relative bpb regression on QAT |
 | `P4–P5` | Rust + `little-gemm` runtime + synthetic `212M` RSS | `>= 98%` argmax parity; Windows `PeakWorkingSetSize <= 90 MB` |
 | `P6–P9` | Verified distillation, O(1) context, `212M` trial | Held-out test gains, flat RSS over `100K` tokens, verified consumer VRAM fit |
+
+## Verified 212M benchmarks
+
+Measured on Windows with `mei-runtime` (`little-gemm` AVX2+FMA CPU backend) using `56.35 MB` `MEI1` cartridges and zero-overlap `mmap` specialist swapping:
+
+| Metric | Verified result | Notes |
+|---|---|---|
+| `chat_212m.mei` | `56.35 MB`, `val_loss=0.6039` | Front-door chat + tool-routing orchestrator |
+| `math_212m.mei` | `56.35 MB`, `val_loss=0.0273` | Word-problem -> symbolic expression specialist |
+| `code_212m.mei` | `56.35 MB`, `val_loss=0.9500` | Python / Rust / C code specialist |
+| Peak RSS (`PeakWorkingSetSize`) | **`66–70 MiB`** | Holds even across live zero-overlap specialist swaps (`<= 90 MiB` gate) |
+| CPU decode speed | **`166–212 tok/s`** | `little_t2_gemm` + `little_q8_gemv` with single-load CRC32 verification |
+| Tool routing & execution | **`5/5`** triggers · **`4/4`** exact Python/Rust/C · **`4/4`** live 6-turn chained-tool swaps | Two-tier symbolic math + `$ans` register + zero-overlap swap |
+
+## Phase 1–2 runtime & training additions
+
+- **`MeiLogic` deterministic verifier (`crates/mei-runtime/src/logic.rs`).** Zero-dependency 3-valued open-world (`YES` / `NO` / `UNKNOWN` / `CONFLICT`) Horn-clause + Modus Tollens verifier with classical negation, strict resource caps, and a pre-seeded FDA Big-9 allergen & dietary taxonomy micro-KB (`<|call:logic|>` / `--logic <logic.mei>`).
+- **`640K` 4-tier `ContextManager` (`crates/mei-runtime/src/context.rs`).** L0 active KV (`85% -> 60%` hysteresis), L1 typed pinned facts + auto-pinner, L2 rolling episodic summary, L3 BM25-indexed archive, and a 3-slot `$ans` (`$ans`, `$ans1`, `$ans2`) numeric register for chained multi-turn math.
+- **Vulkan GPU runtime (`crates/mei-runtime/src/vk.rs`).** Fixed causal GQA/MQA attention over the GPU KV cache with half-split RoPE parity.
+- **640M & logic training (`colab/train_mei_cuda.py`).** Added `--arch 640m` (4-loop `t2` backbone) and `--stage logic` specialist training support.
+
+## Interactive REPL
+
+```powershell
+$env:PATH = "e:\projects\little-stack\little-infer\gemm\build;e:\projects\little-stack\little-infer\vulkan\build;$env:PATH"
+.\target\release\mei-runtime.exe `
+  --chat target\chat_212m.mei `
+  --math target\math_212m.mei `
+  --code target\code_212m.mei `
+  --max-tokens 160
+```
 
 ## Develop
 
