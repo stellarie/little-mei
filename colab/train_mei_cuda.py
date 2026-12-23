@@ -846,8 +846,8 @@ class StreamingPackedDataset:
                                 turns.append((u, a))
                     if ok and turns:
                         convs.append(turns)
-        convs.extend(self._build_synthetic_recall_convs(2000))
-        convs.extend(self._build_synthetic_tool_convs(2000))
+        convs.extend(self._build_synthetic_recall_convs(3000))
+        convs.extend(self._build_synthetic_tool_convs(3000))
         rng = np.random.default_rng(20261222)
         if convs:
             order = rng.permutation(len(convs))
@@ -924,7 +924,7 @@ class StreamingPackedDataset:
             convs.append(turns)
         return convs
 
-    def _build_synthetic_tool_convs(self, n_convs: int = 2000):
+    def _build_synthetic_tool_convs(self, n_convs: int = 3000):
         rng = np.random.default_rng(20261224)
         arith_stems = [
             "What is {expr}?",
@@ -938,41 +938,63 @@ class StreamingPackedDataset:
             "Can you solve {a}x + {b} = {c} for x?",
             "What is x if {a}x + {b} = {c}?",
             "Find x: {a}x + {b} = {c}.",
+            "Solve {a}x - {b} = {c} for x.",
+        ]
+        code_tasks = [
+            ("Write a Python function to check if a string is a palindrome.", "```python\ndef is_palindrome(s: str) -> bool:\n    return s == s[::-1]\n```"),
+            ("Write a Python function to sum all even numbers in a list.", "```python\ndef sum_even(nums: list[int]) -> int:\n    return sum(x for x in nums if x % 2 == 0)\n```"),
+            ("Write a Rust function to check if an integer n is even.", "```rust\nfn is_even(n: i64) -> bool {\n    n % 2 == 0\n}\n```"),
+            ("Write a Rust function to find the maximum value in a slice of i32.", "```rust\nfn max_val(nums: &[i32]) -> Option<i32> {\n    nums.iter().copied().max()\n}\n```"),
+            ("Write a Rust function to clamp x between lo and hi.", "```rust\nfn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {\n    x.max(lo).min(hi)\n}\n```"),
+            ("Write a C function to compute the maximum of two ints.", "```c\nint max_int(int a, int b) {\n    return a > b ? a : b;\n}\n```"),
+            ("Write a C function to compute the factorial of n.", "```c\nlong long factorial(int n) {\n    long long r = 1;\n    for (int i = 2; i <= n; ++i) r *= i;\n    return r;\n}\n```"),
         ]
         convs = []
         for i in range(n_convs):
-            kind = i % 3
+            kind = i % 4
             if kind == 0:
                 a = int(rng.integers(12, 95))
                 b = int(rng.integers(3, 29))
                 c = int(rng.integers(5, 80))
-                expr = f"{a} * {b} + {c}"
-                ans = a * b + c
+                if i % 8 == 0:
+                    expr = f"({a} + {b}) * {c}"
+                    ans = (a + b) * c
+                else:
+                    expr = f"{a} * {b} + {c}"
+                    ans = a * b + c
                 q = arith_stems[int(rng.integers(0, len(arith_stems)))].format(expr=expr)
                 turns = [
-                    (q, f"<|call:math|>{expr}<|end|><|result:math|>{ans}<|end|>The result of {expr} is {ans}."),
+                    (q, f"<|call:math|>{q}<|end|><|result:math|>{ans}<|end|>The result of {expr} is {ans}."),
                     ("Thanks! What is a prime number?", "A prime number is an integer greater than 1 that has no positive divisors other than 1 and itself."),
                 ]
             elif kind == 1:
                 a = int(rng.integers(2, 12))
                 x = int(rng.integers(2, 25))
                 b = int(rng.integers(1, 30))
-                c = a * x + b
-                expr = f"solve: {a}x + {b} = {c}"
-                q = solve_stems[int(rng.integers(0, len(solve_stems)))].format(a=a, b=b, c=c)
+                if i % 8 == 1:
+                    c = a * x - b
+                    q = f"Solve {a}x - {b} = {c} for x."
+                else:
+                    c = a * x + b
+                    q = solve_stems[int(rng.integers(0, 4))].format(a=a, b=b, c=c)
                 turns = [
-                    (q, f"<|call:math|>{expr}<|end|><|result:math|>x = {x}<|end|>Solving {a}x + {b} = {c} gives x = {x}."),
+                    (q, f"<|call:math|>{q}<|end|><|result:math|>x = {x}<|end|>Solving gives x = {x}."),
+                ]
+            elif kind == 2:
+                a = int(rng.integers(10, 60))
+                b = int(rng.integers(2, 9))
+                c = int(rng.integers(2, 8))
+                q = f"A baker makes {a} muffins, sells {b}, and packs the rest into boxes of {c}. How many boxes?"
+                ans = (a - b) / c
+                ans_s = str(int(ans)) if ans == int(ans) else f"{ans:.2f}"
+                turns = [
+                    (q, f"<|call:math|>{q}<|end|><|result:math|>{ans_s}<|end|>There are {ans_s} boxes."),
                 ]
             else:
-                snippets = [
-                    ("Write a function in Rust to check if an integer n is even.", "fn is_even(n: i64) -> bool { n % 2 == 0 }", "Here is a concise Rust function: `fn is_even(n: i64) -> bool { n % 2 == 0 }`."),
-                    ("Write a Rust function to clamp x between lo and hi.", "fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 { x.max(lo).min(hi) }", "You can write: `fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 { x.max(lo).min(hi) }`."),
-                    ("Write a function to sum a slice of i32 in Rust.", "fn sum_slice(nums: &[i32]) -> i32 { nums.iter().sum() }", "Use the iterator `sum` method: `fn sum_slice(nums: &[i32]) -> i32 { nums.iter().sum() }`."),
-                    ("Write a C function to compute the maximum of two ints.", "int max_int(int a, int b) { return a > b ? a : b; }", "Here is a C helper: `int max_int(int a, int b) { return a > b ? a : b; }`."),
-                ]
-                q, code, expl = snippets[int(rng.integers(0, len(snippets)))]
+                q, code = code_tasks[int(rng.integers(0, len(code_tasks)))]
+                # Pass verbatim user prompt to <|call:code|> so code specialist handles it cleanly
                 turns = [
-                    (q, f"<|call:code|>{code}<|end|><|result:code|>ok<|end|>{expl}"),
+                    (q, f"<|call:code|>{q}<|end|><|result:code|>{code}<|end|>Here is the implementation:\n{code}"),
                     ("Thanks, have a great day!", "You're welcome! Have a great day!"),
                 ]
             convs.append(turns)
@@ -980,30 +1002,76 @@ class StreamingPackedDataset:
 
     def _init_math_streams(self):
         rng = np.random.default_rng(20261225)
-        for i in range(2000):
-            if i % 2 == 0:
+        # 20,000 diverse symbolic expression extraction problems (word problems + direct arith/algebra)
+        for i in range(20000):
+            kind = i % 7
+            if kind == 0:
                 a, b, c = int(rng.integers(10, 200)), int(rng.integers(2, 50)), int(rng.integers(1, 150))
-                op = "+" if i % 4 == 0 else "-"
-                ans = (a * b + c) if op == "+" else (a * b - c)
-                self._local_convs.append([(f"Compute {a} * {b} {op} {c}.", f"{a} * {b} = {a * b}, and {a * b} {op} {c} = {ans}. Answer: {ans}")])
-            else:
+                op = "+" if i % 14 == 0 else "-"
+                q = f"Compute {a} * {b} {op} {c}." if i % 2 == 0 else f"What is {a} * {b} {op} {c}?"
+                self._local_convs.append([(q, f"{a} * {b} {op} {c}")])
+            elif kind == 1:
+                a, b, c = int(rng.integers(5, 90)), int(rng.integers(5, 90)), int(rng.integers(2, 25))
+                q = f"Compute ({a} + {b}) * {c}." if i % 2 == 0 else f"What is ({a} + {b}) * {c}?"
+                self._local_convs.append([(q, f"({a} + {b}) * {c}")])
+            elif kind == 2:
                 a, x, b = int(rng.integers(2, 15)), int(rng.integers(1, 40)), int(rng.integers(1, 50))
-                c = a * x + b
-                self._local_convs.append([(f"Solve {a}x + {b} = {c}.", f"Subtract {b}: {a}x = {c - b}. Divide by {a}: x = {x}.")])
-        specs = [
-            ("openai/gsm8k", "main", "train", "question", "answer"),
-            ("meta-math/MetaMathQA", None, "train", "query", "response"),
-            ("AI-MO/NuminaMath-CoT", None, "train", "problem", "solution"),
-        ]
-        for ds_name, cfg_name, split, qk, ak in specs:
-            try:
-                ds = self._load_dataset(ds_name, name=cfg_name, split=split, streaming=True) if cfg_name else self._load_dataset(ds_name, split=split, streaming=True)
-                self._math_iters.append((ds_name, iter(ds), qk, ak))
-                print(f"  [math-stream] connected {ds_name}", flush=True)
-            except Exception as e:
-                print(f"  [math-stream] skipped {ds_name}: {e}", flush=True)
+                if i % 4 == 0:
+                    c = a * x - b
+                    self._local_convs.append([(f"Solve {a}x - {b} = {c} for x.", f"solve: {a}x - {b} = {c}")])
+                else:
+                    c = a * x + b
+                    self._local_convs.append([(f"Solve {a}x + {b} = {c} for x.", f"solve: {a}x + {b} = {c}")])
+            elif kind == 3:
+                total = int(rng.integers(20, 120))
+                sold = int(rng.integers(4, total - 4))
+                per_box = int(rng.integers(2, 10))
+                item = ["muffins", "apples", "cookies", "books", "pencils"][i % 5]
+                q = f"A shop has {total} {item}, sells {sold}, and packs the rest into boxes of {per_box}. How many boxes?"
+                self._local_convs.append([(q, f"({total} - {sold}) / {per_box}")])
+            elif kind == 4:
+                d1, d2 = int(rng.integers(40, 250)), int(rng.integers(40, 250))
+                t1, t2 = int(rng.integers(1, 6)), int(rng.integers(1, 6))
+                q = f"A car travels {d1} km in {t1} hours and then {d2} km in {t2} hours. What is the average speed?"
+                self._local_convs.append([(q, f"({d1} + {d2}) / ({t1} + {t2})")])
+            elif kind == 5:
+                price, qty, disc = int(rng.integers(5, 80)), int(rng.integers(2, 12)), int(rng.integers(1, 20))
+                q = f"You buy {qty} items at ${price} each with a ${disc} discount. What is the total cost?"
+                self._local_convs.append([(q, f"{qty} * {price} - {disc}")])
+            else:
+                a, b, c = int(rng.integers(2, 15)), int(rng.integers(2, 15)), int(rng.integers(10, 100))
+                q = f"If {a} groups each have {b} students and {c} more join, how many students are there in total?"
+                self._local_convs.append([(q, f"{a} * {b} + {c}")])
+        print(f"  [math-symbolic] generated {len(self._local_convs)} symbolic expression problems", flush=True)
 
     def _init_code_streams(self):
+        rng = np.random.default_rng(20261226)
+        templates = [
+            ("Write a Python function to check if a string is a palindrome.", "```python\ndef is_palindrome(s: str) -> bool:\n    return s == s[::-1]\n```"),
+            ("Write a Python function to sum all even numbers in a list.", "```python\ndef sum_even(nums: list[int]) -> int:\n    return sum(x for x in nums if x % 2 == 0)\n```"),
+            ("Write a Python function to reverse a string.", "```python\ndef reverse_string(s: str) -> str:\n    return s[::-1]\n```"),
+            ("Write a Python function to compute the factorial of n.", "```python\ndef factorial(n: int) -> int:\n    res = 1\n    for i in range(2, n + 1):\n        res *= i\n    return res\n```"),
+            ("Write a Python function to check if an integer is prime.", "```python\ndef is_prime(n: int) -> bool:\n    if n < 2:\n        return False\n    for i in range(2, int(n ** 0.5) + 1):\n        if n % i == 0:\n            return False\n    return True\n```"),
+            ("Write a Python function to compute the nth Fibonacci number.", "```python\ndef fibonacci(n: int) -> int:\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n```"),
+            ("Write a Python function for binary search on a sorted list.", "```python\ndef binary_search(arr: list[int], target: int) -> int:\n    lo, hi = 0, len(arr) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if arr[mid] == target:\n            return mid\n        if arr[mid] < target:\n            lo = mid + 1\n        else:\n            hi = mid - 1\n    return -1\n```"),
+            ("Write a Rust function to check if a string is a palindrome.", "```rust\nfn is_palindrome(s: &str) -> bool {\n    s.chars().eq(s.chars().rev())\n}\n```"),
+            ("Write a Rust function to sum all even numbers in a slice.", "```rust\nfn sum_even(nums: &[i64]) -> i64 {\n    nums.iter().copied().filter(|x| x % 2 == 0).sum()\n}\n```"),
+            ("Write a Rust function to find the maximum value in a slice of i32.", "```rust\nfn max_val(nums: &[i32]) -> Option<i32> {\n    nums.iter().copied().max()\n}\n```"),
+            ("Write a Rust function to reverse a string.", "```rust\nfn reverse_string(s: &str) -> String {\n    s.chars().rev().collect()\n}\n```"),
+            ("Write a Rust function to compute the factorial of n.", "```rust\nfn factorial(n: u64) -> u64 {\n    (1..=n).product()\n}\n```"),
+            ("Write a Rust function to check if an integer is prime.", "```rust\nfn is_prime(n: u64) -> bool {\n    if n < 2 { return false; }\n    let mut i = 2;\n    while i * i <= n {\n        if n % i == 0 { return false; }\n        i += 1;\n    }\n    true\n}\n```"),
+            ("Write a Rust function to compute the nth Fibonacci number.", "```rust\nfn fibonacci(n: u32) -> u64 {\n    let (mut a, mut b) = (0u64, 1u64);\n    for _ in 0..n {\n        let next = a + b;\n        a = b;\n        b = next;\n    }\n    a\n}\n```"),
+            ("Write a Rust function for binary search on a sorted slice.", "```rust\nfn binary_search(arr: &[i32], target: i32) -> Option<usize> {\n    let (mut lo, mut hi) = (0, arr.len());\n    while lo < hi {\n        let mid = lo + (hi - lo) / 2;\n        if arr[mid] == target { return Some(mid); }\n        if arr[mid] < target { lo = mid + 1; } else { hi = mid; }\n    }\n    None\n}\n```"),
+            ("Write a C function to compute the maximum of two ints.", "```c\nint max_int(int a, int b) {\n    return a > b ? a : b;\n}\n```"),
+            ("Write a C function to sum all even numbers in an int array.", "```c\nint sum_even(const int *arr, int n) {\n    int s = 0;\n    for (int i = 0; i < n; ++i) {\n        if (arr[i] % 2 == 0) s += arr[i];\n    }\n    return s;\n}\n```"),
+            ("Write a C function to compute the factorial of n.", "```c\nlong long factorial(int n) {\n    long long r = 1;\n    for (int i = 2; i <= n; ++i) r *= i;\n    return r;\n}\n```"),
+            ("Write a C function to check if an integer is prime.", "```c\nint is_prime(int n) {\n    if (n < 2) return 0;\n    for (int i = 2; i * i <= n; ++i) {\n        if (n % i == 0) return 0;\n    }\n    return 1;\n}\n```"),
+            ("Write a C function for binary search on a sorted int array.", "```c\nint binary_search(const int *arr, int n, int target) {\n    int lo = 0, hi = n - 1;\n    while (lo <= hi) {\n        int mid = lo + (hi - lo) / 2;\n        if (arr[mid] == target) return mid;\n        if (arr[mid] < target) lo = mid + 1;\n        else hi = mid - 1;\n    }\n    return -1;\n}\n```"),
+        ]
+        for _ in range(5000):
+            q, a = templates[int(rng.integers(0, len(templates)))]
+            self._local_convs.append([(q, a)])
+        print(f"  [code-clean] generated {len(self._local_convs)} clean Python/Rust/C function examples", flush=True)
         specs = [
             ("ise-uiuc/Magicoder-Evol-Instruct-110K", None, "train", "instruction", "response"),
             ("sahil2801/CodeAlpaca-20k", None, "train", "instruction", "output"),
@@ -1021,7 +1089,7 @@ class StreamingPackedDataset:
         while len(self._st_tok_buf) < self.seq_len:
             self._spec_idx += 1
             turns = None
-            if self._local_convs and (not iters_list or self._spec_idx % 4 == 0):
+            if self._local_convs and (not iters_list or self._spec_idx % 2 == 0):
                 turns = self._local_convs[self._local_idx % len(self._local_convs)]
                 self._local_idx += 1
             elif iters_list:
