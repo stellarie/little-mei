@@ -890,14 +890,22 @@ pub fn run_chat_cli(args: &[String]) -> Result<(), String> {
 
     // Interactive stdin REPL
     let stdin = io::stdin();
+    let mut stdin_lock = stdin.lock();
     let mut stdout = io::stdout();
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    loop {
+        write!(stdout, "user> ").map_err(|e| e.to_string())?;
+        stdout.flush().map_err(|e| e.to_string())?;
+        line.clear();
+        let n = stdin_lock.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed == "/quit" || trimmed == "/exit" {
+        if matches!(trimmed, "/quit" | "/exit" | "quit" | "exit") {
             break;
         }
         let res = session.run_turn(trimmed, max_tokens)?;
