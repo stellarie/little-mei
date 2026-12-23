@@ -176,4 +176,82 @@ mod tests {
             turn.peak_rss_bytes
         );
     }
+
+    #[test]
+    fn mixed_size_zero_overlap_cartridge_swap() {
+        use crate::chat::{ChatSession, SamplingConfig};
+        use mei_core::format::MeiFlags;
+        use mei_core::trie::{TOK_CALL_LOGIC, TOK_CALL_MATH, TOK_RESULT_LOGIC, TOK_RESULT_MATH};
+
+        let large_chat_cfg = MeiConfig {
+            flags: MeiFlags::LOOP_NORM | MeiFlags::LOOP_INJECT | MeiFlags::Q8_KV_CACHE,
+            vocab_size: 2048,
+            d_model: 512,
+            d_ff: 1536,
+            n_heads: 8,
+            n_kv_heads: 2,
+            head_dim: 64,
+            n_prelude: 1,
+            n_core: 4,
+            n_coda: 1,
+            default_loops: 4,
+            max_loops: 4,
+            context_window: 256,
+        };
+        let small_spec_cfg = MeiConfig {
+            flags: MeiFlags::LOOP_NORM | MeiFlags::LOOP_INJECT | MeiFlags::Q8_KV_CACHE,
+            vocab_size: 2048,
+            d_model: 256,
+            d_ff: 768,
+            n_heads: 4,
+            n_kv_heads: 1,
+            head_dim: 64,
+            n_prelude: 1,
+            n_core: 2,
+            n_coda: 1,
+            default_loops: 2,
+            max_loops: 4,
+            context_window: 128,
+        };
+
+        let target = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target");
+        let chat_path = target.join("test_large_chat_swap.mei");
+        let math_path = target.join("test_small_math_swap.mei");
+        let logic_path = target.join("test_small_logic_swap.mei");
+        write_synthetic_cartridge(&large_chat_cfg, &chat_path).expect("write large chat");
+        write_synthetic_cartridge(&small_spec_cfg, &math_path).expect("write small math");
+        write_synthetic_cartridge(&small_spec_cfg, &logic_path).expect("write small logic");
+
+        let mut session = ChatSession::with_sampling(
+            chat_path,
+            Some(math_path),
+            None,
+            Some(logic_path),
+            SamplingConfig::default(),
+        )
+        .expect("init mixed-size session");
+
+        // Turn 1 on large chat (D=512, n_kv_heads=2, 4 loops)
+        let t1 = session.run_turn("Hi!", 4).expect("turn 1 on large chat");
+        assert!(t1.tokens_generated <= 4);
+
+        // Zero-overlap swap to smaller math cartridge (D=256, n_kv_heads=1, 2 loops)
+        let (tok_m, _) = session
+            .handle_specialist_call(TOK_CALL_MATH, "A baker has 10 pies and sells 3")
+            .expect("mixed-size swap to small math");
+        assert_eq!(tok_m, TOK_RESULT_MATH);
+
+        // Zero-overlap swap to smaller logic cartridge (D=256, n_kv_heads=1, 2 loops)
+        let (tok_l, _) = session
+            .handle_specialist_call(TOK_CALL_LOGIC, "natural language logic query")
+            .expect("mixed-size swap to small logic");
+        assert_eq!(tok_l, TOK_RESULT_LOGIC);
+
+        // Turn 2 on large chat resumes with intact KV cache
+        let t2 = session.run_turn("Thanks!", 4).expect("turn 2 on large chat");
+        assert!(t2.tokens_generated <= 4);
+    }
 }
