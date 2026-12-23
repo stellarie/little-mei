@@ -197,6 +197,7 @@ mod tests {
             default_loops: 4,
             max_loops: 4,
             context_window: 256,
+            rope_theta_bits: 50000.0f32.to_bits(),
         };
         let small_spec_cfg = MeiConfig {
             flags: MeiFlags::LOOP_NORM | MeiFlags::LOOP_INJECT | MeiFlags::Q8_KV_CACHE,
@@ -212,6 +213,7 @@ mod tests {
             default_loops: 2,
             max_loops: 4,
             context_window: 128,
+            rope_theta_bits: 0,
         };
 
         let target = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

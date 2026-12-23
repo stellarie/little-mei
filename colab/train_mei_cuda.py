@@ -65,6 +65,18 @@ ARCH_CONFIGS = {
         max_loops=4, context_window=4096, rope_theta=50000.0,
         qk_norm=True, untied_loop_norms=True, learned_loop_alpha=True,
     ),
+    "1b": dict(
+        vocab_size=2048, d_model=2048, d_ff=6144, n_heads=32, n_kv_heads=2,
+        head_dim=64, n_prelude=1, n_core=20, n_coda=1, default_loops=4,
+        max_loops=4, context_window=4096, rope_theta=50000.0,
+        qk_norm=True, untied_loop_norms=True, learned_loop_alpha=True,
+    ),
+    "2b": dict(
+        vocab_size=2048, d_model=2048, d_ff=6144, n_heads=32, n_kv_heads=2,
+        head_dim=64, n_prelude=1, n_core=40, n_coda=1, default_loops=4,
+        max_loops=4, context_window=4096, rope_theta=50000.0,
+        qk_norm=True, untied_loop_norms=True, learned_loop_alpha=True,
+    ),
 }
 
 CONTROL_TOKENS = [
@@ -724,6 +736,20 @@ def export_mei1_cartridge(model: LittleMeiModel, cfg: dict, trie: CompactTrie, o
             rms_list.append(blk.norm_ffn.weight.detach().float().cpu().numpy().astype("<f4"))
     rms_list.append(model.norm_loop.weight.detach().float().cpu().numpy().astype("<f4"))
     rms_list.append(model.norm_final.weight.detach().float().cpu().numpy().astype("<f4"))
+
+    qk_norm = bool(cfg.get("qk_norm", False))
+    untied_loop_norms = bool(cfg.get("untied_loop_norms", False))
+    learned_loop_alpha = bool(cfg.get("learned_loop_alpha", False))
+    if qk_norm:
+        for group in (model.prelude, model.core, model.coda):
+            for blk in group:
+                rms_list.append(blk.norm_q.weight.detach().float().cpu().numpy().astype("<f4"))
+                rms_list.append(blk.norm_k.weight.detach().float().cpu().numpy().astype("<f4"))
+    if untied_loop_norms:
+        for lp in range(1, cfg["max_loops"]):
+            rms_list.append(model.norm_loops[lp].weight.detach().float().cpu().numpy().astype("<f4"))
+    if learned_loop_alpha:
+        rms_list.append(model.loop_alpha.detach().float().cpu().numpy().astype("<f4"))
     rms_bytes = b"".join(arr.tobytes() for arr in rms_list)
 
     sections = [
@@ -744,8 +770,16 @@ def export_mei1_cartridge(model: LittleMeiModel, cfg: dict, trie: CompactTrie, o
         cur = align_up(cur + len(payload), ALIGNMENT)
 
     flags = MEI_FLAGS_LOOP_NORM | MEI_FLAGS_LOOP_INJECT | MEI_FLAGS_Q8_KV_CACHE
+    if qk_norm:
+        flags |= (1 << 4)
+    if untied_loop_norms:
+        flags |= (1 << 5)
+    if learned_loop_alpha:
+        flags |= (1 << 6)
+    rope_theta = float(cfg.get("rope_theta", 10000.0))
+    rope_theta_hdr = rope_theta if abs(rope_theta - 10000.0) > 1e-6 else 0.0
     hdr_body = struct.pack(
-        "<4sHHIIIHHHBBBBBBII",
+        "<4sHHIIIHHHBBBBBBIIf",
         b"MEI1",
         1,
         flags,
@@ -763,6 +797,7 @@ def export_mei1_cartridge(model: LittleMeiModel, cfg: dict, trie: CompactTrie, o
         0,
         cfg["context_window"],
         len(sections),
+        rope_theta_hdr,
     )
     hdr_body += b"\x00" * (124 - len(hdr_body))
     hdr_crc = zlib.crc32(hdr_body) & 0xFFFFFFFF
@@ -1645,6 +1680,7 @@ def main():
     ap.add_argument("--log-every", type=int, default=200)
     ap.add_argument("--val-every", type=int, default=500)
     ap.add_argument("--init-ckpt", default="")
+    ap.add_argument("--upcycle-from", default="", help="Zero-retrain depth-stacking upcycler from a smaller same-width checkpoint")
     ap.add_argument("--save-ckpt", default="")
     ap.add_argument("--resume", default="")
     ap.add_argument("--ckpt-every", type=int, default=500)
@@ -1723,8 +1759,47 @@ def main():
     saved_cursor = None
     ckpt_path = Path(args.save_ckpt) if args.save_ckpt else None
     init_path = Path(args.init_ckpt) if args.init_ckpt else None
+    upcycle_path = Path(args.upcycle_from) if args.upcycle_from else None
     resume_path = Path(args.resume) if args.resume else None
-    if init_path is not None and init_path.exists() and (resume_path is None or not resume_path.exists()):
+    if upcycle_path is not None and upcycle_path.exists() and (resume_path is None or not resume_path.exists()):
+        print(f"Upcycling depth-stacked weights from {upcycle_path} ...", flush=True)
+        src_obj = torch.load(upcycle_path, map_location=device)
+        src_sd = src_obj["model"] if isinstance(src_obj, dict) and "model" in src_obj else src_obj
+        dst_sd = model.state_dict()
+        # Infer source core depth
+        src_core_indices = sorted({
+            int(k.split(".")[1]) for k in src_sd.keys() if k.startswith("core.") and k.split(".")[1].isdigit()
+        })
+        src_n_core = len(src_core_indices)
+        dst_n_core = len(model.core)
+        copied, dup_scaled = 0, 0
+        # 1. Copy all non-core matching keys directly
+        for k, v in dst_sd.items():
+            if not k.startswith("core.") and k in src_sd and src_sd[k].shape == v.shape:
+                dst_sd[k] = src_sd[k].to(v.dtype).clone()
+                copied += 1
+        # 2. Map source core blocks evenly across deeper destination core; scale duplicated wo/wd by 0.1
+        seen_src = set()
+        if src_n_core > 0:
+            for dst_i in range(dst_n_core):
+                src_i = (dst_i * src_n_core) // dst_n_core
+                is_dup = src_i in seen_src
+                seen_src.add(src_i)
+                src_prefix = f"core.{src_i}."
+                dst_prefix = f"core.{dst_i}."
+                for k, v in dst_sd.items():
+                    if k.startswith(dst_prefix):
+                        src_k = src_prefix + k[len(dst_prefix):]
+                        if src_k in src_sd and src_sd[src_k].shape == v.shape:
+                            t = src_sd[src_k].to(v.dtype).clone()
+                            if is_dup and (k.endswith(".wo.weight") or k.endswith(".wd.weight")):
+                                t.mul_(0.1)
+                                dup_scaled += 1
+                            dst_sd[k] = t
+                            copied += 1
+        model.load_state_dict(dst_sd, strict=False)
+        print(f"Upcycled {copied} tensors ({src_n_core} -> {dst_n_core} core blocks, {dup_scaled} duplicated residual projections scaled 0.1x)", flush=True)
+    elif init_path is not None and init_path.exists() and (resume_path is None or not resume_path.exists()):
         print(f"Initializing weights from {init_path} (fresh optimizer & schedule) ...", flush=True)
         state = torch.load(init_path, map_location=device)
         model.load_state_dict(state["model"], strict=False)

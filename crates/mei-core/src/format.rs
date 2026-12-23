@@ -22,6 +22,9 @@ impl MeiFlags {
     pub const LOOP_INJECT: u16 = 1 << 1;
     pub const Q8_KV_PROJ: u16 = 1 << 2;
     pub const Q8_KV_CACHE: u16 = 1 << 3;
+    pub const QK_NORM: u16 = 1 << 4;
+    pub const UNTIED_LOOP_NORMS: u16 = 1 << 5;
+    pub const LEARNED_LOOP_ALPHA: u16 = 1 << 6;
 }
 
 /// Well-known section identifiers in a `MEI1` cartridge.
@@ -66,9 +69,23 @@ pub struct MeiConfig {
     pub default_loops: u8,
     pub max_loops: u8,
     pub context_window: u32,
+    /// Optional IEEE-754 `f32` bits for RoPE theta stored in header bytes `40..44`.
+    /// `0` means default `10000.0` (100% backward-compatible with existing `212m` cartridges).
+    pub rope_theta_bits: u32,
 }
 
 impl MeiConfig {
+    /// Returns the effective RoPE base frequency (`10000.0` when `rope_theta_bits == 0`).
+    #[inline]
+    pub fn rope_theta(&self) -> f32 {
+        if self.rope_theta_bits == 0 {
+            10000.0
+        } else {
+            let v = f32::from_bits(self.rope_theta_bits);
+            if v.is_finite() && v > 0.0 { v } else { 10000.0 }
+        }
+    }
+
     /// 18.75M POC looped `t2` configuration.
     pub const fn poc_18m() -> Self {
         Self {
@@ -85,6 +102,7 @@ impl MeiConfig {
             default_loops: 2,
             max_loops: 4,
             context_window: 2048,
+            rope_theta_bits: 0,
         }
     }
 
@@ -104,6 +122,7 @@ impl MeiConfig {
             default_loops: 2,
             max_loops: 4,
             context_window: 2048,
+            rope_theta_bits: 0,
         }
     }
 }
@@ -214,7 +233,8 @@ impl MeiHeader {
         buf[31] = 0; // reserved
         buf[32..36].copy_from_slice(&self.config.context_window.to_le_bytes());
         buf[36..40].copy_from_slice(&self.section_count.to_le_bytes());
-        // bytes 40..124 reserved (zeroed)
+        buf[40..44].copy_from_slice(&self.config.rope_theta_bits.to_le_bytes());
+        // bytes 44..124 reserved (zeroed)
         let checksum = crc32(&buf[0..124]);
         buf[124..128].copy_from_slice(&checksum.to_le_bytes());
         buf
@@ -259,6 +279,7 @@ impl MeiHeader {
             default_loops: buf[29],
             max_loops: buf[30],
             context_window: u32::from_le_bytes(buf[32..36].try_into().unwrap()),
+            rope_theta_bits: u32::from_le_bytes(buf[40..44].try_into().unwrap()),
         };
         let section_count = u32::from_le_bytes(buf[36..40].try_into().unwrap());
 

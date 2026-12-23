@@ -221,12 +221,18 @@ fn choose_threads(m: usize, n: usize, k: usize, max_threads: i32) -> i32 {
 }
 
 #[inline]
-fn apply_rope_inplace(buf: &mut [f32], n_heads: usize, head_dim: usize, pos: usize) {
+fn apply_rope_inplace(
+    buf: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    pos: usize,
+    rope_theta: f32,
+) {
     let half = head_dim / 2;
     let pos_f = pos as f32;
     let hd_f = head_dim as f32;
     for i in 0..half {
-        let freq = 1.0f32 / 10000.0f32.powf((2 * i) as f32 / hd_f);
+        let freq = 1.0f32 / rope_theta.powf((2 * i) as f32 / hd_f);
         let angle = pos_f * freq;
         let (s, c) = angle.sin_cos();
         for h in 0..n_heads {
@@ -235,6 +241,22 @@ fn apply_rope_inplace(buf: &mut [f32], n_heads: usize, head_dim: usize, pos: usi
             let x2 = buf[base + i + half];
             buf[base + i] = x1 * c - x2 * s;
             buf[base + i + half] = x1 * s + x2 * c;
+        }
+    }
+}
+
+#[inline]
+fn rmsnorm_heads_inplace(buf: &mut [f32], w: &[f32], n_heads: usize, head_dim: usize) {
+    let eps = 1e-5f32;
+    for h in 0..n_heads {
+        let slice = &mut buf[h * head_dim..(h + 1) * head_dim];
+        let mut ss = 0.0f32;
+        for &v in slice.iter() {
+            ss += v * v;
+        }
+        let inv = 1.0 / (ss / head_dim as f32 + eps).sqrt();
+        for i in 0..head_dim {
+            slice[i] = slice[i] * inv * w[i];
         }
     }
 }
@@ -402,12 +424,31 @@ impl<'a> CpuRuntime<'a> {
             max_t,
         );
 
-        // 2. Apply RoPE to Q & K at `pos`, write K/V to ring-buffer Q8 KV cache, and compute GQA/MQA attention
+        // 2. Apply optional QK-Norm + RoPE to Q & K at `pos`, write K/V to ring-buffer Q8 KV cache, and compute GQA/MQA attention
         let inv_sqrt_hd = 1.0 / (head_dim as f32).sqrt();
+        let rope_theta = self.model.config.rope_theta();
         for b in 0..batch {
             let pos = self.kv.pos[b];
-            apply_rope_inplace(&mut self.scratch.q[b * d..(b + 1) * d], n_heads, head_dim, pos);
-            apply_rope_inplace(&mut self.scratch.k[b * kv_dim..(b + 1) * kv_dim], n_kv_heads, head_dim, pos);
+            if let Some(nq) = layer.norm_q {
+                rmsnorm_heads_inplace(&mut self.scratch.q[b * d..(b + 1) * d], nq, n_heads, head_dim);
+            }
+            if let Some(nk) = layer.norm_k {
+                rmsnorm_heads_inplace(&mut self.scratch.k[b * kv_dim..(b + 1) * kv_dim], nk, n_kv_heads, head_dim);
+            }
+            apply_rope_inplace(
+                &mut self.scratch.q[b * d..(b + 1) * d],
+                n_heads,
+                head_dim,
+                pos,
+                rope_theta,
+            );
+            apply_rope_inplace(
+                &mut self.scratch.k[b * kv_dim..(b + 1) * kv_dim],
+                n_kv_heads,
+                head_dim,
+                pos,
+                rope_theta,
+            );
 
             let k_row = &self.scratch.k[b * kv_dim..(b + 1) * kv_dim];
             let v_row = &self.scratch.v[b * kv_dim..(b + 1) * kv_dim];
@@ -576,15 +617,16 @@ impl<'a> CpuRuntime<'a> {
         for lp in 0..self.loops {
             if lp > 0 {
                 // Loop norm + residual injection
+                let alpha = self.model.loop_alpha_val(lp);
                 rmsnorm_rows(
                     &self.scratch.x,
-                    self.model.norm_loop,
+                    self.model.loop_norm(lp),
                     &mut self.scratch.h,
                     batch,
                     d,
                 );
                 for i in 0..batch * d {
-                    self.scratch.x[i] = self.scratch.h[i] + self.scratch.x_orig[i];
+                    self.scratch.x[i] = self.scratch.h[i] + alpha * self.scratch.x_orig[i];
                 }
             }
             for layer in &self.model.core {
@@ -684,8 +726,21 @@ impl<'a> CpuRuntime<'a> {
 
         for s in 0..m {
             let pos = start_pos + s;
-            apply_rope_inplace(&mut ps.q[s * d..(s + 1) * d], n_heads, head_dim, pos);
-            apply_rope_inplace(&mut ps.k[s * kv_dim..(s + 1) * kv_dim], n_kv_heads, head_dim, pos);
+            let rope_theta = self.model.config.rope_theta();
+            if let Some(nq) = layer.norm_q {
+                rmsnorm_heads_inplace(&mut ps.q[s * d..(s + 1) * d], nq, n_heads, head_dim);
+            }
+            if let Some(nk) = layer.norm_k {
+                rmsnorm_heads_inplace(&mut ps.k[s * kv_dim..(s + 1) * kv_dim], nk, n_kv_heads, head_dim);
+            }
+            apply_rope_inplace(&mut ps.q[s * d..(s + 1) * d], n_heads, head_dim, pos, rope_theta);
+            apply_rope_inplace(
+                &mut ps.k[s * kv_dim..(s + 1) * kv_dim],
+                n_kv_heads,
+                head_dim,
+                pos,
+                rope_theta,
+            );
 
             let k_row = &ps.k[s * kv_dim..(s + 1) * kv_dim];
             let v_row = &ps.v[s * kv_dim..(s + 1) * kv_dim];
@@ -807,9 +862,10 @@ impl<'a> CpuRuntime<'a> {
 
             for lp in 0..self.loops {
                 if lp > 0 {
-                    rmsnorm_rows(&ps.x, self.model.norm_loop, &mut ps.h, m, d);
+                    let alpha = self.model.loop_alpha_val(lp);
+                    rmsnorm_rows(&ps.x, self.model.loop_norm(lp), &mut ps.h, m, d);
                     for i in 0..m * d {
-                        ps.x[i] = ps.h[i] + ps.x_orig[i];
+                        ps.x[i] = ps.h[i] + alpha * ps.x_orig[i];
                     }
                 }
                 for layer in &self.model.core {

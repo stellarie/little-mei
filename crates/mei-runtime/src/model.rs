@@ -140,6 +140,8 @@ pub struct LayerWeights<'a> {
     pub wd: T2MatrixView<'a>,
     pub norm_attn: &'a [f32],
     pub norm_ffn: &'a [f32],
+    pub norm_q: Option<&'a [f32]>,
+    pub norm_k: Option<&'a [f32]>,
 }
 
 impl<'a> LayerWeights<'a> {
@@ -165,10 +167,23 @@ pub struct MeiModel<'a> {
     pub core: Vec<LayerWeights<'a>>,
     pub coda: Vec<LayerWeights<'a>>,
     pub norm_loop: &'a [f32],
+    pub norm_loops: Vec<&'a [f32]>,
+    pub loop_alpha: Option<&'a [f32]>,
     pub norm_final: &'a [f32],
 }
 
 impl<'a> MeiModel<'a> {
+    #[inline]
+    pub fn loop_norm(&self, lp: usize) -> &'a [f32] {
+        self.norm_loops.get(lp).copied().unwrap_or(self.norm_loop)
+    }
+
+    #[inline]
+    pub fn loop_alpha_val(&self, lp: usize) -> f32 {
+        self.loop_alpha
+            .and_then(|a| a.get(lp).copied())
+            .unwrap_or(1.0)
+    }
     /// Parses a `MEI1` byte slice (e.g. from `MmapFile`) into zero-copy weight views,
     /// validating all section CRC32 checksums.
     pub fn from_cartridge_bytes(data: &'a [u8]) -> Result<Self, String> {
@@ -247,16 +262,61 @@ impl<'a> MeiModel<'a> {
                     wd,
                     norm_attn: take_norm(),
                     norm_ffn: take_norm(),
+                    norm_q: None,
+                    norm_k: None,
                 });
             }
             Ok(layers)
         };
 
-        let prelude = parse_layers(SectionId::PreludeT2, cfg.n_prelude as usize, &mut take_norm)?;
-        let core = parse_layers(SectionId::CoreT2, cfg.n_core as usize, &mut take_norm)?;
-        let coda = parse_layers(SectionId::CodaT2, cfg.n_coda as usize, &mut take_norm)?;
+        let mut prelude = parse_layers(SectionId::PreludeT2, cfg.n_prelude as usize, &mut take_norm)?;
+        let mut core = parse_layers(SectionId::CoreT2, cfg.n_core as usize, &mut take_norm)?;
+        let mut coda = parse_layers(SectionId::CodaT2, cfg.n_coda as usize, &mut take_norm)?;
         let norm_loop = take_norm();
         let norm_final = take_norm();
+
+        let hd = cfg.head_dim as usize;
+        let has_qk_norm = (cfg.flags & mei_core::format::MeiFlags::QK_NORM) != 0;
+        let has_untied_loop_norms = (cfg.flags & mei_core::format::MeiFlags::UNTIED_LOOP_NORMS) != 0;
+        let has_learned_loop_alpha = (cfg.flags & mei_core::format::MeiFlags::LEARNED_LOOP_ALPHA) != 0;
+
+        if has_qk_norm {
+            let need_qk = total_layers * 2 * hd;
+            if rms_cursor + need_qk > rms_all.len() {
+                return Err("RmsNormF32 too small for QK_NORM weights".to_string());
+            }
+            for layer in prelude.iter_mut().chain(core.iter_mut()).chain(coda.iter_mut()) {
+                layer.norm_q = Some(&rms_all[rms_cursor..rms_cursor + hd]);
+                rms_cursor += hd;
+                layer.norm_k = Some(&rms_all[rms_cursor..rms_cursor + hd]);
+                rms_cursor += hd;
+            }
+        }
+
+        let mut norm_loops = Vec::new();
+        if has_untied_loop_norms {
+            let max_l = cfg.max_loops.max(1) as usize;
+            let extra = max_l.saturating_sub(1);
+            if rms_cursor + extra * d > rms_all.len() {
+                return Err("RmsNormF32 too small for UNTIED_LOOP_NORMS weights".to_string());
+            }
+            norm_loops.push(norm_loop);
+            for _ in 0..extra {
+                norm_loops.push(&rms_all[rms_cursor..rms_cursor + d]);
+                rms_cursor += d;
+            }
+        }
+
+        let loop_alpha = if has_learned_loop_alpha {
+            let max_l = cfg.max_loops.max(1) as usize;
+            if rms_cursor + max_l > rms_all.len() {
+                return Err("RmsNormF32 too small for LEARNED_LOOP_ALPHA weights".to_string());
+            }
+            let slice = &rms_all[rms_cursor..rms_cursor + max_l];
+            Some(slice)
+        } else {
+            None
+        };
 
         Ok(Self {
             config: cfg,
@@ -265,6 +325,8 @@ impl<'a> MeiModel<'a> {
             core,
             coda,
             norm_loop,
+            norm_loops,
+            loop_alpha,
             norm_final,
         })
     }
@@ -290,6 +352,7 @@ pub const fn compact_4m_config() -> MeiConfig {
         default_loops: 2,
         max_loops: 4,
         context_window: 1024,
+        rope_theta_bits: 0,
     }
 }
 
