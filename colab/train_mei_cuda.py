@@ -1447,16 +1447,20 @@ class StreamingPackedDataset:
                 self._local_idx += 1
             elif iters_list:
                 slot = self._spec_idx % len(iters_list)
-                ds_name, it, qk, ak = iters_list[slot]
+                entry = iters_list[slot]
                 try:
-                    row = next(it)
-                    q = (row.get(qk) or "").strip()
-                    inp = (row.get("input") or "").strip()
-                    a = (row.get(ak) or "").strip()
-                    if inp:
-                        q = f"{q}\n\n{inp}"
-                    if q and a and self._is_clean(a):
-                        turns = [(q, a)]
+                    if isinstance(entry, tuple) and len(entry) == 4:
+                        ds_name, it, qk, ak = entry
+                        row = next(it)
+                        q = (row.get(qk) or "").strip()
+                        inp = (row.get("input") or "").strip()
+                        a = (row.get(ak) or "").strip()
+                        if inp:
+                            q = f"{q}\n\n{inp}"
+                        if q and a and self._is_clean(a):
+                            turns = [(q, a)]
+                    else:
+                        turns = next(entry)
                 except StopIteration:
                     iters_list.pop(slot)
                 except Exception:
