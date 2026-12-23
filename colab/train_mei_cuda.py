@@ -951,12 +951,24 @@ class StreamingPackedDataset:
         ]
         convs = []
         for i in range(n_convs):
-            kind = i % 4
+            kind = i % 5
             if kind == 0:
+                a = int(rng.integers(12, 950))
+                b = int(rng.integers(3, 450))
+                op = ["+", "-", "*"][i % 3]
+                if op == "-" and b > a:
+                    a, b = b, a
+                expr = f"{a} {op} {b}"
+                ans = (a + b) if op == "+" else ((a - b) if op == "-" else (a * b))
+                q = f"What is {expr}?"
+                turns = [
+                    (q, f"<|call:math|>{expr}<|end|><|result:math|>{ans}<|end|>The result of {expr} is {ans}."),
+                ]
+            elif kind == 1:
                 a = int(rng.integers(12, 95))
                 b = int(rng.integers(3, 29))
                 c = int(rng.integers(5, 80))
-                if i % 8 == 0:
+                if i % 10 == 1:
                     expr = f"({a} + {b}) * {c}"
                     ans = (a + b) * c
                 else:
@@ -964,14 +976,14 @@ class StreamingPackedDataset:
                     ans = a * b + c
                 q = arith_stems[int(rng.integers(0, len(arith_stems)))].format(expr=expr)
                 turns = [
-                    (q, f"<|call:math|>{q}<|end|><|result:math|>{ans}<|end|>The result of {expr} is {ans}."),
+                    (q, f"<|call:math|>{expr}<|end|><|result:math|>{ans}<|end|>The result of {expr} is {ans}."),
                     ("Thanks! What is a prime number?", "A prime number is an integer greater than 1 that has no positive divisors other than 1 and itself."),
                 ]
-            elif kind == 1:
+            elif kind == 2:
                 a = int(rng.integers(2, 12))
                 x = int(rng.integers(2, 25))
                 b = int(rng.integers(1, 30))
-                if i % 8 == 1:
+                if i % 10 == 2:
                     c = a * x - b
                     q = f"Solve {a}x - {b} = {c} for x."
                 else:
@@ -980,19 +992,32 @@ class StreamingPackedDataset:
                 turns = [
                     (q, f"<|call:math|>{q}<|end|><|result:math|>x = {x}<|end|>Solving gives x = {x}."),
                 ]
-            elif kind == 2:
-                a = int(rng.integers(10, 60))
-                b = int(rng.integers(2, 9))
-                c = int(rng.integers(2, 8))
-                q = f"A baker makes {a} muffins, sells {b}, and packs the rest into boxes of {c}. How many boxes?"
-                ans = (a - b) / c
+            elif kind == 3:
+                sub = i % 3
+                if sub == 0:
+                    a = int(rng.integers(24, 120))
+                    b = int(rng.integers(4, 24))
+                    c = int(rng.integers(2, 9))
+                    q = f"A library has {a} books, lends out {b}, and splits the rest equally across {c} shelves. How many books per shelf?"
+                    ans = (a - b) / c
+                elif sub == 1:
+                    qty = int(rng.integers(2, 18))
+                    price = int(rng.integers(3, 45))
+                    ship = int(rng.integers(2, 15))
+                    q = f"A customer buys {qty} notebooks at ${price} each plus ${ship} shipping. What is the total cost?"
+                    ans = qty * price + ship
+                else:
+                    a = int(rng.integers(10, 60))
+                    b = int(rng.integers(2, 9))
+                    c = int(rng.integers(2, 8))
+                    q = f"A baker makes {a} muffins, sells {b}, and packs the rest into boxes of {c}. How many boxes?"
+                    ans = (a - b) / c
                 ans_s = str(int(ans)) if ans == int(ans) else f"{ans:.2f}"
                 turns = [
-                    (q, f"<|call:math|>{q}<|end|><|result:math|>{ans_s}<|end|>There are {ans_s} boxes."),
+                    (q, f"<|call:math|>{q}<|end|><|result:math|>{ans_s}<|end|>The answer is {ans_s}."),
                 ]
             else:
                 q, code = code_tasks[int(rng.integers(0, len(code_tasks)))]
-                # Pass verbatim user prompt to <|call:code|> so code specialist handles it cleanly
                 turns = [
                     (q, f"<|call:code|>{q}<|end|><|result:code|>{code}<|end|>Here is the implementation:\n{code}"),
                     ("Thanks, have a great day!", "You're welcome! Have a great day!"),
@@ -1018,10 +1043,12 @@ class StreamingPackedDataset:
                 a, x, b = int(rng.integers(2, 15)), int(rng.integers(1, 40)), int(rng.integers(1, 50))
                 if i % 4 == 0:
                     c = a * x - b
-                    self._local_convs.append([(f"Solve {a}x - {b} = {c} for x.", f"solve: {a}x - {b} = {c}")])
+                    q = f"Solve {a}x - {b} = {c} for x." if i % 8 == 0 else f"Solve {a}x - {b} = {c}"
+                    self._local_convs.append([(q, f"solve: {a}x - {b} = {c}")])
                 else:
                     c = a * x + b
-                    self._local_convs.append([(f"Solve {a}x + {b} = {c} for x.", f"solve: {a}x + {b} = {c}")])
+                    q = f"Solve {a}x + {b} = {c} for x." if i % 8 == 2 else f"Solve {a}x + {b} = {c}"
+                    self._local_convs.append([(q, f"solve: {a}x + {b} = {c}")])
             elif kind == 3:
                 total = int(rng.integers(20, 120))
                 sold = int(rng.integers(4, total - 4))
@@ -1035,9 +1062,13 @@ class StreamingPackedDataset:
                 q = f"A car travels {d1} km in {t1} hours and then {d2} km in {t2} hours. What is the average speed?"
                 self._local_convs.append([(q, f"({d1} + {d2}) / ({t1} + {t2})")])
             elif kind == 5:
-                price, qty, disc = int(rng.integers(5, 80)), int(rng.integers(2, 12)), int(rng.integers(1, 20))
-                q = f"You buy {qty} items at ${price} each with a ${disc} discount. What is the total cost?"
-                self._local_convs.append([(q, f"{qty} * {price} - {disc}")])
+                qty, price, extra = int(rng.integers(2, 21)), int(rng.integers(3, 80)), int(rng.integers(1, 25))
+                if i % 2 == 0:
+                    q = f"You buy {qty} items at ${price} each plus ${extra} shipping. What is the total cost?"
+                    self._local_convs.append([(q, f"{qty} * {price} + {extra}")])
+                else:
+                    q = f"You buy {qty} items at ${price} each with a ${extra} discount. What is the total cost?"
+                    self._local_convs.append([(q, f"{qty} * {price} - {extra}")])
             else:
                 a, b, c = int(rng.integers(2, 15)), int(rng.integers(2, 15)), int(rng.integers(10, 100))
                 q = f"If {a} groups each have {b} students and {c} more join, how many students are there in total?"
@@ -1067,6 +1098,20 @@ class StreamingPackedDataset:
             ("Write a C function to compute the factorial of n.", "```c\nlong long factorial(int n) {\n    long long r = 1;\n    for (int i = 2; i <= n; ++i) r *= i;\n    return r;\n}\n```"),
             ("Write a C function to check if an integer is prime.", "```c\nint is_prime(int n) {\n    if (n < 2) return 0;\n    for (int i = 2; i * i <= n; ++i) {\n        if (n % i == 0) return 0;\n    }\n    return 1;\n}\n```"),
             ("Write a C function for binary search on a sorted int array.", "```c\nint binary_search(const int *arr, int n, int target) {\n    int lo = 0, hi = n - 1;\n    while (lo <= hi) {\n        int mid = lo + (hi - lo) / 2;\n        if (arr[mid] == target) return mid;\n        if (arr[mid] < target) lo = mid + 1;\n        else hi = mid - 1;\n    }\n    return -1;\n}\n```"),
+            ("Write a Python function count_vowels(s) to count vowels in a string.", "```python\ndef count_vowels(s: str) -> int:\n    return sum(1 for ch in s.lower() if ch in 'aeiou')\n```"),
+            ("Write a Python function count_words(s) to count words in a string.", "```python\ndef count_words(s: str) -> int:\n    return len(s.split())\n```"),
+            ("Write a Python function gcd(a, b) to compute the greatest common divisor.", "```python\ndef gcd(a: int, b: int) -> int:\n    while b:\n        a, b = b, a % b\n    return abs(a)\n```"),
+            ("Write a Python function celsius_to_fahrenheit(c) to convert Celsius to Fahrenheit.", "```python\ndef celsius_to_fahrenheit(c: float) -> float:\n    return c * 9.0 / 5.0 + 32.0\n```"),
+            ("Write a Python function is_sorted(arr) to check if a list is sorted in ascending order.", "```python\ndef is_sorted(arr: list[int]) -> bool:\n    return all(arr[i] <= arr[i + 1] for i in range(len(arr) - 1))\n```"),
+            ("Write a Python function merge_sorted(a, b) to merge two sorted lists.", "```python\ndef merge_sorted(a: list[int], b: list[int]) -> list[int]:\n    out, i, j = [], 0, 0\n    while i < len(a) and j < len(b):\n        if a[i] <= b[j]:\n            out.append(a[i]); i += 1\n        else:\n            out.append(b[j]); j += 1\n    return out + a[i:] + b[j:]\n```"),
+            ("Write a Rust function find_max(nums: &[i32]) -> Option<i32> to find the maximum element.", "```rust\nfn find_max(nums: &[i32]) -> Option<i32> {\n    nums.iter().copied().max()\n}\n```"),
+            ("Write a Rust function sum_array(nums: &[i32]) -> i32 to sum all elements in a slice.", "```rust\nfn sum_array(nums: &[i32]) -> i32 {\n    nums.iter().copied().sum()\n}\n```"),
+            ("Write a Rust function clamp(x: f64, lo: f64, hi: f64) -> f64.", "```rust\nfn clamp(x: f64, lo: f64, hi: f64) -> f64 {\n    x.max(lo).min(hi)\n}\n```"),
+            ("Write a Rust function dot_product(a: &[f64], b: &[f64]) -> f64.", "```rust\nfn dot_product(a: &[f64], b: &[f64]) -> f64 {\n    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()\n}\n```"),
+            ("Write a Rust function is_sorted(arr: &[i32]) -> bool.", "```rust\nfn is_sorted(arr: &[i32]) -> bool {\n    arr.windows(2).all(|w| w[0] <= w[1])\n}\n```"),
+            ("Write a C function sum_array(const int *arr, int n) to sum all elements.", "```c\nint sum_array(const int *arr, int n) {\n    int total = 0;\n    for (int i = 0; i < n; ++i) total += arr[i];\n    return total;\n}\n```"),
+            ("Write a C function gcd(int a, int b) to compute the greatest common divisor.", "```c\nint gcd(int a, int b) {\n    while (b != 0) {\n        int t = a % b;\n        a = b;\n        b = t;\n    }\n    return a < 0 ? -a : a;\n}\n```"),
+            ("Write a C function find_max(const int *arr, int n) to return the maximum element.", "```c\nint find_max(const int *arr, int n) {\n    int m = arr[0];\n    for (int i = 1; i < n; ++i) {\n        if (arr[i] > m) m = arr[i];\n    }\n    return m;\n}\n```"),
         ]
         for _ in range(5000):
             q, a = templates[int(rng.integers(0, len(templates)))]
