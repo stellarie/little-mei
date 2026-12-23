@@ -1352,70 +1352,191 @@ class StreamingPackedDataset:
 
     def _init_logic_streams(self):
         rng = np.random.default_rng(20261230 + self.seed_offset)
-        # 1. Programmatic FDA Big-9 allergen / negation / Modus Tollens examples in flat MeiLogic DSL
-        big9 = [
-            ("milk", ["cheese_croissant", "butter_scone", "cream_tart"]),
-            ("eggs", ["egg_custard", "brioche_bun", "mayo_sandwich"]),
-            ("fish", ["salmon_roll", "tuna_salad", "anchovy_toast"]),
-            ("shellfish", ["shrimp_pasta", "crab_cake", "lobster_bisque"]),
-            ("tree_nuts", ["almond_tart", "walnut_brownie", "pistachio_gelato"]),
-            ("peanuts", ["peanut_butter_cookie", "satay_skewer", "peanut_brittle"]),
-            ("wheat", ["wheat_bagel", "sourdough_toast", "udon_bowl"]),
-            ("soybeans", ["tofu_stirfry", "soy_latte", "edamame_salad"]),
-            ("sesame", ["sesame_bun", "tahini_wrap", "halva_bar"]),
-        ]
+        # Pure Natural-Language -> MeiLogic DSL translator (matches crates/mei-runtime/src/logic.rs bit-for-bit).
+        # Never emits prose or true/false/unknown; emits ONLY `fact: ...`, `rule: ...`, `query: ?...`.
         people = [
-            "Alice", "Bruno", "Chloe", "Devon", "Elena", "Felix", "Grace", "Hana",
-            "Ivan", "Juno", "Luna", "Marco", "Nadia", "Omar", "Priya", "Quinn",
+            "Ren", "Aoi", "Sora", "Yuki", "Kai", "Mei", "Hana", "Kenji", "Mina", "Taro",
+            "Rina", "Haru", "Kaito", "Yuna", "Daiki", "Natsuki", "Sho", "Emi", "Riku", "Saki",
+            "Alice", "Bruno", "Chloe", "Devon", "Elena", "Felix", "Grace", "Ivan", "Juno", "Luna",
+            "Marco", "Nadia", "Omar", "Priya", "Quinn", "Rosa", "Samir", "Tessa", "Uri", "Vera",
+            "Walt", "Xena", "Yusuf", "Zara", "Liam", "Noah", "Maya", "Aria", "Ezra", "Milo",
+            "Clara", "Hugo", "Nora", "Theo", "Iris", "Owen", "Freya", "Caleb", "Lydia", "Jude",
+            "Amara", "Bram", "Cora", "Dante", "Esme", "Finn", "Gemma", "Hector", "Ines", "Jonas",
+            "Kira", "Leif", "Maren", "Nico", "Orla", "Pavel", "Rhea", "Soren", "Talia", "Vance",
         ]
-        safe_foods = ["apple_slice", "rice_cake", "fruit_salad", "mint_tea", "oat_porridge"]
-        props = [
-            ("rained", "ground_wet"),
-            ("power_out", "lights_off"),
-            ("door_locked", "cannot_enter"),
-            ("alarm_set", "siren_rings"),
-            ("oven_on", "kitchen_warm"),
-            ("battery_empty", "device_off"),
-            ("road_closed", "traffic_detoured"),
-            ("pipe_frozen", "no_water"),
+        # (allergen, [(ingredient, dish_name), ...])
+        allergy_cases = [
+            ("shellfish", [
+                ("shrimp", "shrimp_dumplings"), ("crab", "crab_cake"), ("lobster", "lobster_bisque"),
+                ("prawn", "prawn_curry"), ("oyster", "oyster_stew"), ("clam", "clam_chowder"),
+                ("mussel", "mussel_pasta"), ("scallop", "scallop_risotto"), ("krill", "krill_broth"),
+            ]),
+            ("peanuts", [
+                ("peanuts", "peanut_noodles"), ("peanut_butter", "pb_cookie"), ("peanuts", "satay_skewer"),
+                ("peanuts", "kung_pao_bowl"), ("peanut_oil", "crispy_tofu"), ("peanuts", "peanut_brittle"),
+            ]),
+            ("tree_nuts", [
+                ("almonds", "almond_tart"), ("walnuts", "walnut_brownie"), ("pistachios", "pistachio_gelato"),
+                ("cashews", "cashew_stirfry"), ("hazelnuts", "hazelnut_crepe"), ("pecans", "pecan_pie"),
+            ]),
+            ("dairy", [
+                ("cheese", "cheese_croissant"), ("butter", "butter_scone"), ("cream", "cream_tart"),
+                ("milk", "milk_pudding"), ("yogurt", "yogurt_parfait"), ("whey", "whey_shake"),
+            ]),
+            ("eggs", [
+                ("eggs", "egg_custard"), ("egg_yolk", "brioche_bun"), ("mayo", "mayo_sandwich"),
+                ("eggs", "omelette_wrap"), ("meringue", "lemon_meringue"), ("eggs", "carbonara"),
+            ]),
+            ("fish", [
+                ("salmon", "salmon_roll"), ("tuna", "tuna_salad"), ("anchovy", "anchovy_toast"),
+                ("cod", "cod_fritter"), ("mackerel", "mackerel_bento"), ("sardine", "sardine_pasta"),
+            ]),
+            ("wheat", [
+                ("wheat", "wheat_bagel"), ("flour", "sourdough_toast"), ("wheat", "udon_bowl"),
+                ("gluten", "ramen_noodles"), ("semolina", "couscous_salad"), ("barley", "barley_soup"),
+            ]),
+            ("soy", [
+                ("tofu", "tofu_stirfry"), ("soy_milk", "soy_latte"), ("edamame", "edamame_salad"),
+                ("miso", "miso_soup"), ("tempeh", "tempeh_taco"), ("soy_sauce", "teriyaki_bowl"),
+            ]),
+            ("sesame", [
+                ("sesame", "sesame_bun"), ("tahini", "tahini_wrap"), ("sesame", "halva_bar"),
+                ("sesame_oil", "dan_dan_noodles"), ("sesame", "sesame_mochi"), ("hummus", "hummus_plate"),
+            ]),
         ]
-        syn_count = 400 if self.split == "val" else 6000
+        safe_dishes = [
+            ("apple", "apple_slice"), ("rice", "rice_cake"), ("berries", "fruit_salad"),
+            ("mint", "mint_tea"), ("oats", "oat_porridge"), ("cucumber", "cucumber_roll"),
+            ("mango", "mango_sorbet"), ("potato", "baked_potato"), ("corn", "corn_tortilla"),
+            ("spinach", "spinach_soup"), ("carrot", "carrot_sticks"), ("banana", "banana_smoothie"),
+        ]
+        # Entities for syllogisms / MP / MT / Open-World
+        entities = [
+            "Socrates", "Pingu", "Tweety", "Rex", "Whiskers", "Bambi", "Nemo", "Dumbo", "Simba", "Koko",
+            "cedar", "oak", "pine", "maple", "birch", "willow", "spruce", "redwood", "bamboo", "fern",
+            "sparrow", "eagle", "owl", "robin", "falcon", "penguin", "ostrich", "swan", "crow", "finch",
+            "cobalt", "copper", "iron", "gold", "silver", "zinc", "nickel", "quartz", "granite", "basalt",
+            "saturn", "mars", "venus", "pluto", "ceres", "europa", "titan", "phobos", "comet_x", "vega",
+            "alpha", "beta", "gamma", "delta", "server_a", "node_b", "router_c", "sensor_d", "valve_e", "pump_f",
+            "dr_lin", "prof_wu", "chef_sato", "pilot_kim", "nurse_ali", "judge_fox", "coach_ray", "mayor_lee",
+        ]
+        # 2-step chains (A -> B) for Modus Ponens & Modus Tollens
+        mp_mt_pairs = [
+            ("human", "mortal"), ("bird", "feathered"), ("mammal", "warm_blooded"), ("fish", "aquatic"),
+            ("conifer", "evergreen"), ("cactus", "succulent"), ("metal", "conductive"), ("gas", "compressible"),
+            ("square", "rectangle"), ("prime_gt_2", "odd"), ("surgeon", "doctor"), ("violinist", "musician"),
+            ("rained", "wet"), ("frozen", "solid"), ("charged", "powered"), ("encrypted", "secure"),
+            ("verified", "trusted"), ("compiled", "executable"), ("indexed", "searchable"), ("cached", "fast"),
+            ("unlocked", "accessible"), ("hydrated", "healthy"), ("calibrated", "accurate"), ("insulated", "warm"),
+            ("pollinated", "fruiting"), ("fermented", "acidic"), ("pressurized", "sealed"), ("grounded", "safe"),
+        ]
+        # 3-step transitive chains (A -> B -> C)
+        trans_triples = [
+            ("cedar", "conifer", "tree"), ("sparrow", "songbird", "bird"), ("poodle", "dog", "mammal"),
+            ("cobra", "snake", "reptile"), ("salmon", "trout_family", "fish"), ("oak", "hardwood", "plant"),
+            ("copper", "metal", "conductor"), ("ruby", "gemstone", "mineral"), ("square", "rectangle", "polygon"),
+            ("surgeon", "doctor", "clinician"), ("haiku", "poem", "literature"), ("sonata", "piece", "music"),
+            ("sedan", "car", "vehicle"), ("ferry", "ship", "watercraft"), ("glider", "aircraft", "machine"),
+            ("laptop", "computer", "electronic"), ("rust_crate", "package", "artifact"), ("neuron", "cell", "organism_part"),
+            ("glacier", "ice_sheet", "freshwater"), ("hurricane", "cyclone", "storm"), ("espresso", "coffee", "beverage"),
+        ]
+        # Unrelated predicates for Open-World Unknown
+        open_world_pairs = [
+            ("tall", "fast"), ("blue", "heavy"), ("wooden", "magnetic"), ("sweet", "spicy"),
+            ("local", "expensive"), ("quiet", "broken"), ("ancient", "fragile"), ("solar", "waterproof"),
+            ("organic", "frozen"), ("metallic", "transparent"), ("striped", "nocturnal"), ("coastal", "arid"),
+        ]
+
+        syn_count = 600 if self.split == "val" else 12000
         syn_logic = []
         for i in range(syn_count):
-            mode = i % 3
+            mode = i % 5
             if mode == 0:
-                # Positive FDA Big-9 allergen unsafe inference
+                # Pattern 1: Allergy / dietary safety
                 person = str(people[int(rng.integers(0, len(people)))])
-                allergen, foods = big9[int(rng.integers(0, len(big9)))]
-                food = str(foods[int(rng.integers(0, len(foods)))])
-                user = (
-                    f"fact: allergic({person}, {allergen}).\n"
-                    f"fact: contains({food}, {allergen}).\n"
-                    f"rule: unsafe(X, F) :- allergic(X, A), contains(F, A).\n"
-                    f"query: unsafe({person}, {food})?"
+                allergen, dishes = allergy_cases[int(rng.integers(0, len(allergy_cases)))]
+                if i % 10 == 0:
+                    ing, dish = safe_dishes[int(rng.integers(0, len(safe_dishes)))]
+                else:
+                    ing, dish = dishes[int(rng.integers(0, len(dishes)))]
+                p_lo = person.lower()
+                dish_spaced = dish.replace("_", " ")
+                ing_spaced = ing.replace("_", " ")
+                prompts = [
+                    f"{person} is allergic to {allergen}. The {dish_spaced} contains {ing_spaced}. Can {person} eat {dish_spaced}?",
+                    f"If {person} has a {allergen} allergy and {dish_spaced} is made with {ing_spaced}, is {dish_spaced} safe for {person} to eat?",
+                    f"{person} cannot eat {allergen}. {dish_spaced} has {ing_spaced} in it. May {person} eat {dish_spaced}?",
+                ]
+                user = prompts[int(rng.integers(0, len(prompts)))]
+                ans = (
+                    f"fact: allergic({p_lo}, {allergen})\n"
+                    f"fact: contains({dish}, {ing})\n"
+                    f"query: ?eat({p_lo}, {dish})"
                 )
-                ans = f"true ({person} is allergic to {allergen}, and {food} contains {allergen})"
             elif mode == 1:
-                # Negation / safe food check
-                person = str(people[int(rng.integers(0, len(people)))])
-                allergen, _ = big9[int(rng.integers(0, len(big9)))]
-                food = str(safe_foods[int(rng.integers(0, len(safe_foods)))])
-                user = (
-                    f"fact: allergic({person}, {allergen}).\n"
-                    f"fact: not contains({food}, {allergen}).\n"
-                    f"rule: unsafe(X, F) :- allergic(X, A), contains(F, A).\n"
-                    f"query: unsafe({person}, {food})?"
+                # Pattern 2: Modus Ponens
+                ent = str(entities[int(rng.integers(0, len(entities)))])
+                a_pred, b_pred = mp_mt_pairs[int(rng.integers(0, len(mp_mt_pairs)))]
+                e_lo = ent.lower()
+                prompts = [
+                    f"All {a_pred} things are {b_pred}. {ent} is {a_pred}. Is {ent} {b_pred}?",
+                    f"If something is {a_pred}, then it is {b_pred}. We know {ent} is {a_pred}. Does that mean {ent} is {b_pred}?",
+                    f"Every {a_pred} is {b_pred}, and {ent} is {a_pred}. Is {ent} {b_pred}?",
+                ]
+                user = prompts[int(rng.integers(0, len(prompts)))]
+                ans = (
+                    f"rule: {b_pred}(X) :- {a_pred}(X)\n"
+                    f"fact: {a_pred}({e_lo})\n"
+                    f"query: ?{b_pred}({e_lo})"
                 )
-                ans = f"false ({food} does not contain {allergen})"
+            elif mode == 2:
+                # Pattern 3: Modus Tollens
+                ent = str(entities[int(rng.integers(0, len(entities)))])
+                a_pred, b_pred = mp_mt_pairs[int(rng.integers(0, len(mp_mt_pairs)))]
+                e_lo = ent.lower()
+                prompts = [
+                    f"If something is {a_pred}, then it is {b_pred}. {ent} is not {b_pred}. Is {ent} {a_pred}?",
+                    f"All {a_pred} are {b_pred}. However, {ent} is not {b_pred}. Could {ent} be {a_pred}?",
+                    f"Every {a_pred} must be {b_pred}, and {ent} is definitely not {b_pred}. Is {ent} {a_pred}?",
+                ]
+                user = prompts[int(rng.integers(0, len(prompts)))]
+                ans = (
+                    f"rule: {b_pred}(X) :- {a_pred}(X)\n"
+                    f"fact: !{b_pred}({e_lo})\n"
+                    f"query: ?{a_pred}({e_lo})"
+                )
+            elif mode == 3:
+                # Pattern 4: Open-World Unknown
+                ent = str(entities[int(rng.integers(0, len(entities)))])
+                a_pred, b_pred = open_world_pairs[int(rng.integers(0, len(open_world_pairs)))]
+                e_lo = ent.lower()
+                prompts = [
+                    f"{ent} is {a_pred}. Is {ent} {b_pred}?",
+                    f"We only know that {ent} is {a_pred}. Can we conclude that {ent} is {b_pred}?",
+                    f"Given that {ent} is {a_pred}, is {ent} {b_pred}?",
+                ]
+                user = prompts[int(rng.integers(0, len(prompts)))]
+                ans = (
+                    f"fact: {a_pred}({e_lo})\n"
+                    f"query: ?{b_pred}({e_lo})"
+                )
             else:
-                # Modus Tollens: (P -> Q), not Q |- not P
-                p_atom, q_atom = props[int(rng.integers(0, len(props)))]
-                user = (
-                    f"rule: {q_atom} :- {p_atom}.\n"
-                    f"fact: not {q_atom}.\n"
-                    f"query: not {p_atom}?"
+                # Pattern 5: Multi-hop transitive syllogism
+                ent = str(entities[int(rng.integers(0, len(entities)))])
+                a_pred, b_pred, c_pred = trans_triples[int(rng.integers(0, len(trans_triples)))]
+                e_lo = ent.lower()
+                prompts = [
+                    f"All {a_pred} are {b_pred}, and all {b_pred} are {c_pred}. {ent} is a {a_pred}. Is {ent} a {c_pred}?",
+                    f"Every {a_pred} is a {b_pred}. Every {b_pred} is a {c_pred}. Since {ent} is a {a_pred}, is {ent} a {c_pred}?",
+                    f"If X is {a_pred} then X is {b_pred}; if X is {b_pred} then X is {c_pred}. {ent} is {a_pred}. Is {ent} {c_pred}?",
+                ]
+                user = prompts[int(rng.integers(0, len(prompts)))]
+                ans = (
+                    f"rule: {b_pred}(X) :- {a_pred}(X)\n"
+                    f"rule: {c_pred}(X) :- {b_pred}(X)\n"
+                    f"fact: {a_pred}({e_lo})\n"
+                    f"query: ?{c_pred}({e_lo})"
                 )
-                ans = f"true (by Modus Tollens from {q_atom} :- {p_atom} and not {q_atom})"
             syn_logic.append([(user, ans)])
 
         def syn_gen():
@@ -1425,53 +1546,7 @@ class StreamingPackedDataset:
                 idx += 1
 
         self._logic_iters.append(syn_gen())
-
-        # 2. Stream ungated tasksource/{proofwriter,ruletaker,prontoqa}, gracefully skipping unavailable datasets
-        for ds_name in ("tasksource/proofwriter", "tasksource/ruletaker", "tasksource/prontoqa"):
-            try:
-                ds = self._load_dataset(ds_name, split="train", streaming=True)
-                is_val = self.split == "val"
-
-                def _make_logic_gen(stream_ds, want_val):
-                    for idx, row in enumerate(stream_ds):
-                        if want_val != (idx % 20 == 0):
-                            continue
-                        theory = str(
-                            row.get("theory")
-                            or row.get("context")
-                            or row.get("premise")
-                            or ""
-                        ).strip()
-                        question = str(
-                            row.get("question")
-                            or row.get("hypothesis")
-                            or row.get("query")
-                            or ""
-                        ).strip()
-                        answer = str(
-                            row.get("answer")
-                            or row.get("label")
-                            or ""
-                        ).strip()
-                        if not theory or not question or not answer:
-                            continue
-                        lines = [ln.strip() for ln in theory.replace(".", ".\n").splitlines() if ln.strip()]
-                        dsl_lines = []
-                        for ln in lines[:12]:
-                            low = ln.lower()
-                            if " if " in low or low.startswith("if ") or "implies" in low or "all " in low:
-                                dsl_lines.append(f"rule: {ln}")
-                            else:
-                                dsl_lines.append(f"fact: {ln}")
-                        dsl_lines.append(f"query: {question}")
-                        yield [("\n".join(dsl_lines), answer)]
-
-                self._logic_iters.append(_make_logic_gen(ds, is_val))
-                print(f"  [logic:{self.split}] streaming {ds_name}", flush=True)
-            except Exception as e:
-                print(f"  [logic] skipping {ds_name}: {e}", flush=True)
-
-        print(f"  [logic:{self.split}] initialized {len(self._logic_iters)} logic streams ({len(syn_logic)} synthetic FDA-Big9/MT)", flush=True)
+        print(f"  [logic:{self.split}] initialized pure MeiLogic DSL translator stream ({len(syn_logic)} examples across 5 reasoning patterns)", flush=True)
 
     def _next_specialist_seq(self, iters_list):
         while len(self._st_tok_buf) < self.seq_len:
