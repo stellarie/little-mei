@@ -848,11 +848,13 @@ class StreamingPackedDataset:
                         convs.append(turns)
         convs.extend(self._build_synthetic_recall_convs(3000))
         convs.extend(self._build_synthetic_tool_convs(3000))
+        convs.extend(self._build_synthetic_multiturn_chained_convs(2500))
+        convs.extend(self._build_synthetic_cross_turn_inference_convs(2500))
         rng = np.random.default_rng(20261222)
         if convs:
             order = rng.permutation(len(convs))
             self._local_convs = [convs[i] for i in order]
-        print(f"  [sft-mix] loaded {len(self._local_convs)} clean Dolly+OpenAssistant+Recall+Tool conversations", flush=True)
+        print(f"  [sft-mix] loaded {len(self._local_convs)} clean Dolly+OpenAssistant+Recall+Tool+Chained+Inference conversations", flush=True)
 
     def _build_synthetic_recall_convs(self, n_convs: int = 2000):
         rng = np.random.default_rng(20261223)
@@ -921,6 +923,110 @@ class StreamingPackedDataset:
                 ("Wait, do you remember my name and what project I'm working on?", f"Yes! Your name is {name}, and you're working on {proj} ({desc}) in {lang}."),
                 ("Can you briefly summarize what we talked about, then say goodbye?", f"Sure, {name}! We introduced your {lang} project {proj}, reviewed {cs_q.lower().rstrip('?')}, noted that {capital} ({river}) is the capital of {country}, and shared a quick coding tip. Good luck with {proj}, and goodbye!"),
             ]
+            convs.append(turns)
+        return convs
+
+    def _build_synthetic_multiturn_chained_convs(self, n_convs: int = 2500):
+        rng = np.random.default_rng(20261227)
+        names = [
+            "Hannah", "Daniel", "Sofia", "Mateo", "claire", "Owen", "Nora", "Leo",
+            "Aria", "Caleb", "Mila", "Ethan", "Ruby", "Sam", "Iris", "Jude",
+            "Eva", "Miles", "Zoe", "Theo", "Lina", "Hugo", "Tara", "Finn",
+        ]
+        everyday_projects = [
+            ("a bakery inventory app", "Rust"),
+            ("a weather dashboard", "TypeScript"),
+            ("a warehouse tracker", "C++"),
+            ("a recipe organizer", "Python"),
+            ("a budget planner", "Rust"),
+            ("a podcast player", "TypeScript"),
+            ("a habit tracker", "Swift"),
+            ("a garden watering scheduler", "C"),
+            ("a book lending tracker", "Rust"),
+            ("a music playlist tool", "Python"),
+            ("a transit arrival monitor", "Go"),
+            ("a photo tagging utility", "C++"),
+        ]
+        code_pairs = [
+            ("Write a Python function count_vowels(s) to count vowels in a string.", "```python\ndef count_vowels(s: str) -> int:\n    return sum(1 for ch in s.lower() if ch in 'aeiou')\n```"),
+            ("Write a Rust function find_max(nums: &[i32]) -> Option<i32> to find the maximum element.", "```rust\nfn find_max(nums: &[i32]) -> Option<i32> {\n    nums.iter().copied().max()\n}\n```"),
+            ("Write a C function sum_array(const int *arr, int n) to sum all elements.", "```c\nint sum_array(const int *arr, int n) {\n    int total = 0;\n    for (int i = 0; i < n; ++i) total += arr[i];\n    return total;\n}\n```"),
+            ("Write a Python function is_prime(n) to check if n is prime.", "```python\ndef is_prime(n: int) -> bool:\n    if n < 2: return False\n    for i in range(2, int(n ** 0.5) + 1):\n        if n % i == 0: return False\n    return True\n```"),
+        ]
+        convs = []
+        for i in range(n_convs):
+            name = str(names[int(rng.integers(0, len(names)))]).capitalize()
+            proj, lang = everyday_projects[int(rng.integers(0, len(everyday_projects)))]
+            a2, b2 = int(rng.integers(11, 89)), int(rng.integers(4, 39))
+            expr2 = f"{a2} * {b2}"
+            ans2 = a2 * b2
+            total3 = int(rng.integers(36, 120))
+            sold3 = int(rng.integers(6, 24))
+            per3 = int(rng.integers(3, 9))
+            rem3 = (total3 - sold3) // per3 * per3
+            total3 = rem3 + sold3
+            ans3 = rem3 // per3
+            item3 = ["muffins", "books", "apples", "cups", "tickets"][i % 5]
+            q3 = f"A shop has {total3} {item3}, sells {sold3}, and packs the rest into boxes of {per3}. How many boxes?"
+            a4, x4, b4 = int(rng.integers(2, 11)), int(rng.integers(2, 20)), int(rng.integers(3, 25))
+            c4 = a4 * x4 + b4
+            q4 = f"Solve {a4}x + {b4} = {c4} for x."
+            q5, code5 = code_pairs[i % len(code_pairs)]
+            turns = [
+                (f"Hi! My name is {name} and I'm building {proj} in {lang}.", f"Hi {name}! Building {proj} in {lang} sounds awesome. How can I help?"),
+                (f"What is {expr2}?", f"<|call:math|>{expr2}<|end|><|result:math|>{ans2}<|end|>The result of {expr2} is {ans2}."),
+                (q3, f"<|call:math|>{q3}<|end|><|result:math|>{ans3}<|end|>There are {ans3} boxes."),
+                (q4, f"<|call:math|>{q4}<|end|><|result:math|>x = {x4}<|end|>Solving gives x = {x4}."),
+                (q5, f"<|call:code|>{q5}<|end|><|result:code|>{code5}<|end|>Here is the implementation:\n{code5}"),
+                ("What was my name and what project am I building?", f"Your name is {name}, and you're building {proj} in {lang}."),
+            ]
+            convs.append(turns)
+        return convs
+
+    def _build_synthetic_cross_turn_inference_convs(self, n_convs: int = 2500):
+        rng = np.random.default_rng(20261228)
+        friends = [
+            ("Yuki", "green tea", "peanuts", "a peanut butter cookie"),
+            ("Marco", "espresso", "shellfish", "shrimp pasta"),
+            ("Nadia", "chamomile tea", "dairy", "a cheese croissant"),
+            ("Devon", "iced coffee", "tree nuts", "an almond tart"),
+            ("Priya", "mango lassi", "gluten", "a wheat bagel"),
+            ("Soren", "hot chocolate", "strawberries", "a strawberry muffin"),
+            ("Tessa", "matcha latte", "sesame", "a sesame bun"),
+            ("Omar", "mint tea", "eggs", "an egg custard"),
+            ("Rina", "lemonade", "soy", "a soy milk latte"),
+            ("Felix", "apple cider", "walnuts", "a walnut brownie"),
+        ]
+        items = [
+            ("packs", "stickers", "albums"),
+            ("boxes", "muffins", "trays"),
+            ("crates", "apples", "baskets"),
+            ("bags", "marbles", "jars"),
+            ("stacks", "cards", "decks"),
+        ]
+        convs = []
+        for i in range(n_convs):
+            if i % 2 == 0:
+                pack_w, item_w, cont_w = items[i % len(items)]
+                packs = int(rng.integers(3, 10))
+                per_pack = int(rng.integers(8, 25))
+                total = packs * per_pack
+                conts = int(rng.integers(2, 9))
+                rem = ((total - 4) // conts) * conts
+                given = total - rem
+                per_cont = rem // conts
+                turns = [
+                    (f"I have {packs} {pack_w} of {per_pack} {item_w}.", f"Got it — you have {packs} {pack_w} of {per_pack} {item_w}."),
+                    (f"I give {given} to my friend. How many are left?", f"<|call:math|>{packs} * {per_pack} - {given}<|end|><|result:math|>{rem}<|end|>You have {rem} {item_w} left."),
+                    (f"If I split those equally into {conts} {cont_w}, how many per {cont_w.rstrip('s')}?", f"<|call:math|>{rem} / {conts}<|end|><|result:math|>{per_cont}<|end|>There are {per_cont} {item_w} per {cont_w.rstrip('s')}."),
+                ]
+            else:
+                fname, drink, allergy, snack = friends[i % len(friends)]
+                turns = [
+                    (f"My friend {fname} loves {drink} and is allergic to {allergy}.", f"Good to know! I'll remember that {fname} loves {drink} and is allergic to {allergy}."),
+                    ("We are going to a cafe. What drink should I order for them?", f"You should order {drink} for {fname}."),
+                    (f"Should I get them {snack}?", f"No, {fname} is allergic to {allergy}, so avoid {snack}."),
+                ]
             convs.append(turns)
         return convs
 
@@ -1021,6 +1127,110 @@ class StreamingPackedDataset:
                 turns = [
                     (q, f"<|call:code|>{q}<|end|><|result:code|>{code}<|end|>Here is the implementation:\n{code}"),
                     ("Thanks, have a great day!", "You're welcome! Have a great day!"),
+                ]
+            convs.append(turns)
+        return convs
+
+    def _build_synthetic_multiturn_chained_convs(self, n_convs: int = 2500):
+        rng = np.random.default_rng(20261227)
+        names = [
+            "Hannah", "Daniel", "Sofia", "Mateo", "claire", "Owen", "Nora", "Leo",
+            "Aria", "Caleb", "Mila", "Ethan", "Ruby", "Sam", "Iris", "Jude",
+            "Eva", "Miles", "Zoe", "Theo", "Lina", "Hugo", "Tara", "Finn",
+        ]
+        everyday_projects = [
+            ("a bakery inventory app", "Rust"),
+            ("a weather dashboard", "TypeScript"),
+            ("a warehouse tracker", "C++"),
+            ("a recipe organizer", "Python"),
+            ("a budget planner", "Rust"),
+            ("a podcast player", "TypeScript"),
+            ("a habit tracker", "Swift"),
+            ("a garden watering scheduler", "C"),
+            ("a book lending tracker", "Rust"),
+            ("a music playlist tool", "Python"),
+            ("a transit arrival monitor", "Go"),
+            ("a photo tagging utility", "C++"),
+        ]
+        code_pairs = [
+            ("Write a Python function count_vowels(s) to count vowels in a string.", "```python\ndef count_vowels(s: str) -> int:\n    return sum(1 for ch in s.lower() if ch in 'aeiou')\n```"),
+            ("Write a Rust function find_max(nums: &[i32]) -> Option<i32> to find the maximum element.", "```rust\nfn find_max(nums: &[i32]) -> Option<i32> {\n    nums.iter().copied().max()\n}\n```"),
+            ("Write a C function sum_array(const int *arr, int n) to sum all elements.", "```c\nint sum_array(const int *arr, int n) {\n    int total = 0;\n    for (int i = 0; i < n; ++i) total += arr[i];\n    return total;\n}\n```"),
+            ("Write a Python function is_prime(n) to check if n is prime.", "```python\ndef is_prime(n: int) -> bool:\n    if n < 2: return False\n    for i in range(2, int(n ** 0.5) + 1):\n        if n % i == 0: return False\n    return True\n```"),
+        ]
+        convs = []
+        for i in range(n_convs):
+            name = str(names[int(rng.integers(0, len(names)))]).capitalize()
+            proj, lang = everyday_projects[int(rng.integers(0, len(everyday_projects)))]
+            a2, b2 = int(rng.integers(11, 89)), int(rng.integers(4, 39))
+            expr2 = f"{a2} * {b2}"
+            ans2 = a2 * b2
+            total3 = int(rng.integers(36, 120))
+            sold3 = int(rng.integers(6, 24))
+            per3 = int(rng.integers(3, 9))
+            rem3 = (total3 - sold3) // per3 * per3
+            total3 = rem3 + sold3
+            ans3 = rem3 // per3
+            item3 = ["muffins", "books", "apples", "cups", "tickets"][i % 5]
+            q3 = f"A shop has {total3} {item3}, sells {sold3}, and packs the rest into boxes of {per3}. How many boxes?"
+            a4, x4, b4 = int(rng.integers(2, 11)), int(rng.integers(2, 20)), int(rng.integers(3, 25))
+            c4 = a4 * x4 + b4
+            q4 = f"Solve {a4}x + {b4} = {c4} for x."
+            q5, code5 = code_pairs[i % len(code_pairs)]
+            turns = [
+                (f"Hi! My name is {name} and I'm building {proj} in {lang}.", f"Hi {name}! Building {proj} in {lang} sounds awesome. How can I help?"),
+                (f"What is {expr2}?", f"<|call:math|>{expr2}<|end|><|result:math|>{ans2}<|end|>The result of {expr2} is {ans2}."),
+                (q3, f"<|call:math|>{q3}<|end|><|result:math|>{ans3}<|end|>There are {ans3} boxes."),
+                (q4, f"<|call:math|>{q4}<|end|><|result:math|>x = {x4}<|end|>Solving gives x = {x4}."),
+                (q5, f"<|call:code|>{q5}<|end|><|result:code|>{code5}<|end|>Here is the implementation:\n{code5}"),
+                ("What was my name and what project am I building?", f"Your name is {name}, and you're building {proj} in {lang}."),
+            ]
+            convs.append(turns)
+        return convs
+
+    def _build_synthetic_cross_turn_inference_convs(self, n_convs: int = 2500):
+        rng = np.random.default_rng(20261228)
+        friends = [
+            ("Yuki", "green tea", "peanuts", "a peanut butter cookie"),
+            ("Marco", "espresso", "shellfish", "shrimp pasta"),
+            ("Nadia", "chamomile tea", "dairy", "a cheese croissant"),
+            ("Devon", "iced coffee", "tree nuts", "an almond tart"),
+            ("Priya", "mango lassi", "gluten", "a wheat bagel"),
+            ("Soren", "hot chocolate", "strawberries", "a strawberry muffin"),
+            ("Tessa", "matcha latte", "sesame", "a sesame bun"),
+            ("Omar", "mint tea", "eggs", "an egg custard"),
+            ("Rina", "lemonade", "soy", "a soy milk latte"),
+            ("Felix", "apple cider", "walnuts", "a walnut brownie"),
+        ]
+        items = [
+            ("packs", "stickers", "albums"),
+            ("boxes", "muffins", "trays"),
+            ("crates", "apples", "baskets"),
+            ("bags", "marbles", "jars"),
+            ("stacks", "cards", "decks"),
+        ]
+        convs = []
+        for i in range(n_convs):
+            if i % 2 == 0:
+                pack_w, item_w, cont_w = items[i % len(items)]
+                packs = int(rng.integers(3, 10))
+                per_pack = int(rng.integers(8, 25))
+                total = packs * per_pack
+                conts = int(rng.integers(2, 9))
+                rem = ((total - 4) // conts) * conts
+                given = total - rem
+                per_cont = rem // conts
+                turns = [
+                    (f"I have {packs} {pack_w} of {per_pack} {item_w}.", f"Got it — you have {packs} {pack_w} of {per_pack} {item_w}."),
+                    (f"I give {given} to my friend. How many are left?", f"<|call:math|>{packs} * {per_pack} - {given}<|end|><|result:math|>{rem}<|end|>You have {rem} {item_w} left."),
+                    (f"If I split those equally into {conts} {cont_w}, how many per {cont_w.rstrip('s')}?", f"<|call:math|>{rem} / {conts}<|end|><|result:math|>{per_cont}<|end|>There are {per_cont} {item_w} per {cont_w.rstrip('s')}."),
+                ]
+            else:
+                fname, drink, allergy, snack = friends[i % len(friends)]
+                turns = [
+                    (f"My friend {fname} loves {drink} and is allergic to {allergy}.", f"Good to know! I'll remember that {fname} loves {drink} and is allergic to {allergy}."),
+                    ("We are going to a cafe. What drink should I order for them?", f"You should order {drink} for {fname}."),
+                    (f"Should I get them {snack}?", f"No, {fname} is allergic to {allergy}, so avoid {snack}."),
                 ]
             convs.append(turns)
         return convs
