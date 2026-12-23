@@ -23,6 +23,8 @@ TOK_EOS = 258
 TOK_USER = 259
 TOK_ASSISTANT = 260
 TOK_END = 261
+TOK_CALL_MATH = 262
+TOK_CALL_CODE = 263
 NO_TOKEN = 0xFFFF
 
 ALIGNMENT = 128
@@ -792,10 +794,18 @@ class StreamingPackedDataset:
         self._seq_counter = 0
         self._sft_mix_counter = 0
 
+        self._math_iters = []
+        self._code_iters = []
+        self._spec_idx = 0
+
         if stage == "sft":
             for fname in ("databricks-dolly-15k.jsonl", "openassistant_best_replies_train.jsonl"):
                 download_if_missing(fname, DATASET_URLS[fname], data_dir / fname)
             self._load_local_sft_convs()
+        elif stage == "math":
+            self._init_math_streams()
+        elif stage == "code":
+            self._init_code_streams()
 
     def _is_clean(self, text: str) -> bool:
         low = text.lower()
@@ -837,7 +847,7 @@ class StreamingPackedDataset:
                     if ok and turns:
                         convs.append(turns)
         convs.extend(self._build_synthetic_recall_convs(2000))
-        convs.extend(self._build_synthetic_tool_convs(800))
+        convs.extend(self._build_synthetic_tool_convs(2000))
         rng = np.random.default_rng(20261222)
         if convs:
             order = rng.permutation(len(convs))
@@ -914,8 +924,21 @@ class StreamingPackedDataset:
             convs.append(turns)
         return convs
 
-    def _build_synthetic_tool_convs(self, n_convs: int = 800):
+    def _build_synthetic_tool_convs(self, n_convs: int = 2000):
         rng = np.random.default_rng(20261224)
+        arith_stems = [
+            "What is {expr}?",
+            "Compute {expr}.",
+            "Calculate {expr}.",
+            "Evaluate {expr}.",
+            "Can you compute {expr} for me?",
+        ]
+        solve_stems = [
+            "Solve {a}x + {b} = {c} for x.",
+            "Can you solve {a}x + {b} = {c} for x?",
+            "What is x if {a}x + {b} = {c}?",
+            "Find x: {a}x + {b} = {c}.",
+        ]
         convs = []
         for i in range(n_convs):
             kind = i % 3
@@ -925,8 +948,9 @@ class StreamingPackedDataset:
                 c = int(rng.integers(5, 80))
                 expr = f"{a} * {b} + {c}"
                 ans = a * b + c
+                q = arith_stems[int(rng.integers(0, len(arith_stems)))].format(expr=expr)
                 turns = [
-                    (f"Compute {expr}.", f"<|call:math|>{expr}<|end|><|result:math|>{ans}<|end|>The result of {expr} is {ans}."),
+                    (q, f"<|call:math|>{expr}<|end|><|result:math|>{ans}<|end|>The result of {expr} is {ans}."),
                     ("Thanks! What is a prime number?", "A prime number is an integer greater than 1 that has no positive divisors other than 1 and itself."),
                 ]
             elif kind == 1:
@@ -935,14 +959,16 @@ class StreamingPackedDataset:
                 b = int(rng.integers(1, 30))
                 c = a * x + b
                 expr = f"solve: {a}x + {b} = {c}"
+                q = solve_stems[int(rng.integers(0, len(solve_stems)))].format(a=a, b=b, c=c)
                 turns = [
-                    (f"Can you solve {a}x + {b} = {c} for x?", f"<|call:math|>{expr}<|end|><|result:math|>x = {x}<|end|>Solving {a}x + {b} = {c} gives x = {x}."),
+                    (q, f"<|call:math|>{expr}<|end|><|result:math|>x = {x}<|end|>Solving {a}x + {b} = {c} gives x = {x}."),
                 ]
             else:
                 snippets = [
-                    ("Write a one-line Rust check for an even integer n.", "fn is_even(n: i64) -> bool { n % 2 == 0 }", "Here is a concise Rust helper: `fn is_even(n: i64) -> bool { n % 2 == 0 }`."),
+                    ("Write a function in Rust to check if an integer n is even.", "fn is_even(n: i64) -> bool { n % 2 == 0 }", "Here is a concise Rust function: `fn is_even(n: i64) -> bool { n % 2 == 0 }`."),
                     ("Write a Rust function to clamp x between lo and hi.", "fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 { x.max(lo).min(hi) }", "You can write: `fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 { x.max(lo).min(hi) }`."),
-                    ("How do I sum a slice of i32 in Rust?", "let total: i32 = nums.iter().sum();", "Use the iterator `sum` method: `let total: i32 = nums.iter().sum();`."),
+                    ("Write a function to sum a slice of i32 in Rust.", "fn sum_slice(nums: &[i32]) -> i32 { nums.iter().sum() }", "Use the iterator `sum` method: `fn sum_slice(nums: &[i32]) -> i32 { nums.iter().sum() }`."),
+                    ("Write a C function to compute the maximum of two ints.", "int max_int(int a, int b) { return a > b ? a : b; }", "Here is a C helper: `int max_int(int a, int b) { return a > b ? a : b; }`."),
                 ]
                 q, code, expl = snippets[int(rng.integers(0, len(snippets)))]
                 turns = [
@@ -951,6 +977,80 @@ class StreamingPackedDataset:
                 ]
             convs.append(turns)
         return convs
+
+    def _init_math_streams(self):
+        rng = np.random.default_rng(20261225)
+        for i in range(2000):
+            if i % 2 == 0:
+                a, b, c = int(rng.integers(10, 200)), int(rng.integers(2, 50)), int(rng.integers(1, 150))
+                op = "+" if i % 4 == 0 else "-"
+                ans = (a * b + c) if op == "+" else (a * b - c)
+                self._local_convs.append([(f"Compute {a} * {b} {op} {c}.", f"{a} * {b} = {a * b}, and {a * b} {op} {c} = {ans}. Answer: {ans}")])
+            else:
+                a, x, b = int(rng.integers(2, 15)), int(rng.integers(1, 40)), int(rng.integers(1, 50))
+                c = a * x + b
+                self._local_convs.append([(f"Solve {a}x + {b} = {c}.", f"Subtract {b}: {a}x = {c - b}. Divide by {a}: x = {x}.")])
+        specs = [
+            ("openai/gsm8k", "main", "train", "question", "answer"),
+            ("meta-math/MetaMathQA", None, "train", "query", "response"),
+            ("AI-MO/NuminaMath-CoT", None, "train", "problem", "solution"),
+        ]
+        for ds_name, cfg_name, split, qk, ak in specs:
+            try:
+                ds = self._load_dataset(ds_name, name=cfg_name, split=split, streaming=True) if cfg_name else self._load_dataset(ds_name, split=split, streaming=True)
+                self._math_iters.append((ds_name, iter(ds), qk, ak))
+                print(f"  [math-stream] connected {ds_name}", flush=True)
+            except Exception as e:
+                print(f"  [math-stream] skipped {ds_name}: {e}", flush=True)
+
+    def _init_code_streams(self):
+        specs = [
+            ("ise-uiuc/Magicoder-Evol-Instruct-110K", None, "train", "instruction", "response"),
+            ("sahil2801/CodeAlpaca-20k", None, "train", "instruction", "output"),
+            ("iamtarun/python_code_instructions_18k_alpaca", None, "train", "instruction", "output"),
+        ]
+        for ds_name, cfg_name, split, qk, ak in specs:
+            try:
+                ds = self._load_dataset(ds_name, name=cfg_name, split=split, streaming=True) if cfg_name else self._load_dataset(ds_name, split=split, streaming=True)
+                self._code_iters.append((ds_name, iter(ds), qk, ak))
+                print(f"  [code-stream] connected {ds_name}", flush=True)
+            except Exception as e:
+                print(f"  [code-stream] skipped {ds_name}: {e}", flush=True)
+
+    def _next_specialist_seq(self, iters_list):
+        while len(self._st_tok_buf) < self.seq_len:
+            self._spec_idx += 1
+            turns = None
+            if self._local_convs and (not iters_list or self._spec_idx % 4 == 0):
+                turns = self._local_convs[self._local_idx % len(self._local_convs)]
+                self._local_idx += 1
+            elif iters_list:
+                slot = self._spec_idx % len(iters_list)
+                ds_name, it, qk, ak = iters_list[slot]
+                try:
+                    row = next(it)
+                    q = (row.get(qk) or "").strip()
+                    inp = (row.get("input") or "").strip()
+                    a = (row.get(ak) or "").strip()
+                    if inp:
+                        q = f"{q}\n\n{inp}"
+                    if q and a and self._is_clean(a):
+                        turns = [(q, a)]
+                except StopIteration:
+                    iters_list.pop(slot)
+                except Exception:
+                    iters_list.pop(slot)
+            if not turns:
+                continue
+            t_ids, m_ids = encode_turns(self.trie, turns)
+            if t_ids:
+                self._st_tok_buf.extend(t_ids)
+                self._st_msk_buf.extend(m_ids)
+        t = self._st_tok_buf[:self.seq_len]
+        m = self._st_msk_buf[:self.seq_len]
+        del self._st_tok_buf[:self.seq_len]
+        del self._st_msk_buf[:self.seq_len]
+        return t, m
 
     def _next_fineweb_seq(self):
         while len(self._fw_tok_buf) < self.seq_len:
@@ -1030,6 +1130,10 @@ class StreamingPackedDataset:
             self._seq_counter += 1
             if self.stage == "pretrain":
                 t, m = self._next_fineweb_seq()
+            elif self.stage == "math":
+                t, m = self._next_specialist_seq(self._math_iters)
+            elif self.stage == "code":
+                t, m = self._next_specialist_seq(self._code_iters)
             else:
                 use_replay = (not force_primary) and (self.replay_ratio > 0.0) and (self._seq_counter % max(1, int(round(1.0 / self.replay_ratio))) == 0)
                 t, m = self._next_fineweb_seq() if use_replay else self._next_smoltalk_seq()
@@ -1098,7 +1202,7 @@ def scheduled_jepa_lambda(step: int, total_steps: int, peak_lambda: float) -> fl
 
 def main():
     ap = argparse.ArgumentParser(description="Train little-mei Looped t2 QAT + LLM-JEPA on CUDA and export MEI1.")
-    ap.add_argument("--stage", default="legacy", choices=["legacy", "pretrain", "sft"])
+    ap.add_argument("--stage", default="legacy", choices=["legacy", "pretrain", "sft", "math", "code"])
     ap.add_argument("--arch", default="212m", choices=list(ARCH_CONFIGS.keys()))
     ap.add_argument("--steps", type=int, default=4000)
     ap.add_argument("--batch-size", type=int, default=8)
@@ -1207,7 +1311,7 @@ def main():
         saved_cursor = state.get("cursor", None)
         print(f"Resumed at step {start_step} (best_val_loss={best_val_loss:.4f}, cursor={saved_cursor})", flush=True)
 
-    if args.stage in ("pretrain", "sft"):
+    if args.stage in ("pretrain", "sft", "math", "code"):
         print(f"Building streaming dataset (stage={args.stage}, replay={args.replay_ratio}) and carving {args.val_batches} fixed holdout val batches...", flush=True)
         train_ds = StreamingPackedDataset(args.seq_len, args.stage, trie, data_dir=data_dir, replay_ratio=args.replay_ratio)
         fixed_val_batches = [train_ds.next_batch(args.batch_size, args.seq_len, force_primary=True) for _ in range(args.val_batches)]
@@ -1231,11 +1335,11 @@ def main():
     model.train()
     t_start = time.time()
     t_log = t_start
-    warmup = 150 if args.stage == "sft" else max(1, int((0.03 if args.stage == "pretrain" else 0.05) * args.steps))
+    warmup = 150 if args.stage in ("sft", "math", "code") else max(1, int((0.03 if args.stage == "pretrain" else 0.05) * args.steps))
     warmup = min(warmup, max(1, args.steps // 5))
     total_toks_processed = 0
     toks_per_step = eff_batch * (args.seq_len - 1)
-    q8_start_step = int(0.85 * args.steps) if args.stage == "sft" else max(start_step + 1, args.steps - 1000)
+    q8_start_step = int(0.85 * args.steps) if args.stage in ("sft", "math", "code") else max(start_step + 1, args.steps - 1000)
 
     for step in range(start_step + 1, args.steps + 1):
         if start_step > 0 and args.lr_resume_warmup > 0:
@@ -1273,6 +1377,9 @@ def main():
             y_tgt = toks[:, 1:]
             y_msk = masks[:, 1:]
             ce_w = torch.where(y_tgt == TOK_END, y_msk * 2.0, y_msk)
+            if args.stage == "sft":
+                is_call = (y_tgt == TOK_CALL_MATH) | (y_tgt == TOK_CALL_CODE)
+                ce_w = torch.where(is_call, y_msk * 3.5, ce_w)
 
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
                 logits, h = model(x_in, return_hidden=True, q8_embed=use_q8_embed)

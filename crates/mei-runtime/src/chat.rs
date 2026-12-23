@@ -29,6 +29,8 @@ pub fn evaluate_math_expr(raw: &str) -> Result<String, String> {
         .or_else(|| s.strip_prefix("evaluate:"))
         .or_else(|| s.strip_prefix("calculate "))
         .unwrap_or(s)
+        .trim()
+        .trim_end_matches(['.', '?', '!'])
         .trim();
 
     if s.contains('=') && s.contains('x') {
