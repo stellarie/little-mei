@@ -771,7 +771,145 @@ pub fn run_specialist_cartridge(
     Ok(trie.decode_to_string(&out))
 }
 
-/// Runs the `--chat <chat.mei> [--math <math.mei>] [--code <code.mei>] [--logic <logic.mei>] [--prompt <text>] [--max-tokens N]` CLI.
+/// Runs one turn on Vulkan GPU (`--vk`) via 1-submit-per-token `VkRuntime`.
+fn run_chat_vk_cli(
+    chat_path: &Path,
+    scripted_prompt: Option<&str>,
+    max_tokens: usize,
+    sampling: SamplingConfig,
+) -> Result<(), String> {
+    let vk_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("..")
+        .join("little-infer")
+        .join("vulkan");
+    let mmap = open_mmap(chat_path)
+        .map_err(|e| format!("mmap {}: {e}", chat_path.display()))?;
+    let model = MeiModel::from_cartridge_bytes(mmap.as_slice())?;
+    let trie = MeiCartridgeRef::parse_unchecked(mmap.as_slice())
+        .ok()
+        .and_then(|c| c.section(SectionId::Trie))
+        .and_then(|b| CompactTrie::from_bytes(b).ok())
+        .unwrap_or_else(CompactTrie::p0_default);
+    let loops = model.config.default_loops.max(1) as usize;
+    let ctx = little_vk::host::VkCtx::new(0, 0, true)?;
+    let info = ctx.info()?;
+    let mut rt = crate::vk::VkRuntime::new(&ctx, &vk_root, &model, 1, loops)?;
+    // Unmap cartridge after GPU upload so host RSS drops immediately.
+    let cfg = model.config;
+    drop(model);
+    drop(mmap);
+
+    let init_rss = self_rss();
+    let peak_vram = rt.peak_vram_bytes();
+    println!(
+        "[chat-vk] loaded {} on \"{}\" (D={}, F={}, layers={}+{}+{}, loops={}, flags=0x{:x}, theta={}) | PeakVRAM={:.2} MiB | PeakRSS={:.2} MiB",
+        chat_path.display(),
+        info.name,
+        cfg.d_model,
+        cfg.d_ff,
+        cfg.n_prelude,
+        cfg.n_core,
+        cfg.n_coda,
+        loops,
+        cfg.flags,
+        cfg.rope_theta(),
+        peak_vram as f64 / (1024.0 * 1024.0),
+        init_rss.peak_working_set_bytes as f64 / (1024.0 * 1024.0)
+    );
+
+    let mut rng_state = sampling.seed;
+    let mut run_one = |user_input: &str| -> Result<(), String> {
+        let is_first = rt.pos() == 0;
+        let mut prompt_u16 = Vec::with_capacity(user_input.len() + 5);
+        if is_first {
+            prompt_u16.push(TOK_BOS);
+        }
+        prompt_u16.push(TOK_USER);
+        prompt_u16.extend_from_slice(&trie.encode_str(user_input));
+        prompt_u16.push(TOK_END);
+        prompt_u16.push(TOK_ASSISTANT);
+        let prompt_u32: Vec<u32> = prompt_u16.iter().map(|&t| t as u32).collect();
+
+        let t_p = Instant::now();
+        let _ = rt.prefill(&prompt_u32)?;
+        let prefill_ms = t_p.elapsed().as_secs_f64() * 1000.0;
+
+        let t_dec = Instant::now();
+        let mut out_tokens: Vec<u16> = Vec::new();
+        let mut cur_tok = sample_token(rt.last_logits(), &out_tokens, &sampling, &mut rng_state);
+        let mut next = [0u32; 1];
+        let mut gpu_us_sum = 0.0f64;
+        let mut gpu_steps = 0usize;
+
+        while out_tokens.len() < max_tokens {
+            if cur_tok == TOK_END || cur_tok == TOK_EOS {
+                break;
+            }
+            out_tokens.push(cur_tok);
+            rt.decode_step(&[cur_tok as u32], &mut next)?;
+            gpu_us_sum += rt.last_gpu_us();
+            gpu_steps += 1;
+            cur_tok = sample_token(rt.last_logits(), &out_tokens, &sampling, &mut rng_state);
+        }
+        let decode_secs = t_dec.elapsed().as_secs_f64();
+        rt.decode_step(&[TOK_END as u32], &mut next)?;
+
+        let decode_tps = if !out_tokens.is_empty() {
+            out_tokens.len() as f64 / decode_secs.max(1e-6)
+        } else {
+            0.0
+        };
+        let avg_gpu_ms = if gpu_steps > 0 {
+            (gpu_us_sum / gpu_steps as f64) / 1000.0
+        } else {
+            0.0
+        };
+        let rss = self_rss();
+        println!("assistant> {}", trie.decode_to_string(&out_tokens));
+        println!(
+            "[chat-vk] tokens={} | prefill={:.1}ms | decode={:.1} tok/s ({:.2} ms/tok, gpu={:.2} ms/tok) | PeakVRAM={:.2} MiB | PeakRSS={:.2} MiB",
+            out_tokens.len(),
+            prefill_ms,
+            decode_tps,
+            if decode_tps > 0.0 { 1000.0 / decode_tps } else { 0.0 },
+            avg_gpu_ms,
+            rt.peak_vram_bytes() as f64 / (1024.0 * 1024.0),
+            rss.peak_working_set_bytes as f64 / (1024.0 * 1024.0)
+        );
+        Ok(())
+    };
+
+    if let Some(prompt) = scripted_prompt {
+        return run_one(prompt);
+    }
+
+    let stdin = io::stdin();
+    let mut stdin_lock = stdin.lock();
+    let mut stdout = io::stdout();
+    let mut line = String::new();
+    loop {
+        write!(stdout, "user> ").map_err(|e| e.to_string())?;
+        stdout.flush().map_err(|e| e.to_string())?;
+        line.clear();
+        let n = stdin_lock.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(trimmed, "/quit" | "/exit" | "quit" | "exit") {
+            break;
+        }
+        run_one(trimmed)?;
+    }
+    Ok(())
+}
+
+/// Runs the `--chat <chat.mei> [--vk] [--math <math.mei>] [--code <code.mei>] [--logic <logic.mei>] [--prompt <text>] [--max-tokens N]` CLI.
 pub fn run_chat_cli(args: &[String]) -> Result<(), String> {
     let mut chat_path: Option<PathBuf> = None;
     let mut math_path: Option<PathBuf> = None;
@@ -779,6 +917,7 @@ pub fn run_chat_cli(args: &[String]) -> Result<(), String> {
     let mut logic_path: Option<PathBuf> = None;
     let mut scripted_prompt: Option<String> = None;
     let mut max_tokens: usize = 64;
+    let mut use_vk = false;
     let mut sampling = SamplingConfig::default();
 
     let mut i = 0;
@@ -826,6 +965,9 @@ pub fn run_chat_cli(args: &[String]) -> Result<(), String> {
             "--greedy" => {
                 sampling.greedy = true;
             }
+            "--vk" => {
+                use_vk = true;
+            }
             "--temp" => {
                 i += 1;
                 let s = args.get(i).ok_or("--temp requires a float")?;
@@ -853,6 +995,9 @@ pub fn run_chat_cli(args: &[String]) -> Result<(), String> {
     }
 
     let chat_path = chat_path.ok_or("missing --chat <chat.mei>")?;
+    if use_vk {
+        return run_chat_vk_cli(&chat_path, scripted_prompt.as_deref(), max_tokens, sampling);
+    }
     let mut session =
         ChatSession::with_sampling(chat_path.clone(), math_path, code_path, logic_path, sampling)?;
 
