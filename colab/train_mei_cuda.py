@@ -743,8 +743,8 @@ def export_mei1_cartridge(model: LittleMeiModel, cfg: dict, trie: CompactTrie, o
     if qk_norm:
         for group in (model.prelude, model.core, model.coda):
             for blk in group:
-                rms_list.append(blk.norm_q.weight.detach().float().cpu().numpy().astype("<f4"))
-                rms_list.append(blk.norm_k.weight.detach().float().cpu().numpy().astype("<f4"))
+                rms_list.append(blk.q_norm.weight.detach().float().cpu().numpy().astype("<f4"))
+                rms_list.append(blk.k_norm.weight.detach().float().cpu().numpy().astype("<f4"))
     if untied_loop_norms:
         for lp in range(1, cfg["max_loops"]):
             rms_list.append(model.norm_loops[lp].weight.detach().float().cpu().numpy().astype("<f4"))
