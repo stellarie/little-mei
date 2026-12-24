@@ -817,6 +817,152 @@ def export_mei1_cartridge(model: LittleMeiModel, cfg: dict, trie: CompactTrie, o
     return len(out)
 
 
+def unpack_q8(buf: memoryview, offset: int, n: int, k: int) -> tuple[np.ndarray, int]:
+    """Bit-exact inverse of quant_pack_q8."""
+    kp = align_up(k, 32)
+    nb = kp // 32
+    w_len = n * kp
+    w_pad = align_up(w_len, 16)
+    s_len = n * nb * 2
+    s_pad = align_up(s_len, 16)
+    q = np.frombuffer(buf[offset:offset + w_len], dtype=np.int8).reshape(n, nb, 32)
+    s = np.frombuffer(buf[offset + w_pad:offset + w_pad + s_len], dtype="<f2").reshape(n, nb).astype(np.float32)
+    w = (q.astype(np.float32) * s[:, :, None]).reshape(n, kp)[:, :k].copy()
+    return w, offset + w_pad + s_pad
+
+
+def unpack_t2(buf: memoryview, offset: int, n: int, k: int) -> tuple[np.ndarray, int]:
+    """Bit-exact inverse of quant_pack_t2."""
+    kp = align_up(k, 128)
+    nb = kp // 128
+    p_len = n * nb * 32
+    p_pad = align_up(p_len, 16)
+    s_len = n * nb * 2
+    s_pad = align_up(s_len, 16)
+    packed = np.frombuffer(buf[offset:offset + p_len], dtype=np.uint8).reshape(n, nb, 32)
+    s = np.frombuffer(buf[offset + p_pad:offset + p_pad + s_len], dtype="<f2").reshape(n, nb).astype(np.float32)
+    c0 = (packed & 3).astype(np.int8) - 1
+    c1 = ((packed >> 2) & 3).astype(np.int8) - 1
+    c2 = ((packed >> 4) & 3).astype(np.int8) - 1
+    c3 = ((packed >> 6) & 3).astype(np.int8) - 1
+    codes = np.stack([c0, c1, c2, c3], axis=2).reshape(n, nb, 128)
+    w = (codes.astype(np.float32) * s[:, :, None]).reshape(n, kp)[:, :k].copy()
+    return w, offset + p_pad + s_pad
+
+
+def load_mei1_state_dict(mei_path: Path) -> tuple[dict, dict]:
+    """Unpacks a MEI1 cartridge (.mei) back into an FP32 PyTorch state_dict + parsed config."""
+    raw = mei_path.read_bytes()
+    mv = memoryview(raw)
+    (
+        magic, version, flags, vocab_size, d_model, d_ff,
+        n_heads, n_kv_heads, head_dim, n_prelude, n_core, n_coda,
+        default_loops, max_loops, _rsv, context_window, section_count, rope_theta_hdr,
+    ) = struct.unpack_from("<4sHHIIIHHHBBBBBBIIf", mv, 0)
+    if magic != b"MEI1" or version != 1:
+        raise ValueError(f"Unsupported MEI cartridge: magic={magic!r}, version={version}")
+    rope_theta = float(rope_theta_hdr) if (rope_theta_hdr > 0.0 and np.isfinite(rope_theta_hdr)) else 10000.0
+    sections = {}
+    for i in range(section_count):
+        sid, _r0, off, blen, _crc, _r1 = struct.unpack_from("<IIQQII", mv, 128 + i * 32)
+        sections[sid] = mv[off:off + blen]
+
+    d, f, v = int(d_model), int(d_ff), int(vocab_size)
+    kv_dim = int(n_kv_heads) * int(head_dim)
+    hd = int(head_dim)
+    sd = {}
+
+    emb_w, _ = unpack_q8(sections[1], 0, v, d)
+    sd["embed.weight"] = torch.from_numpy(emb_w)
+
+    def unpack_group(sec_id: int, prefix: str, count: int):
+        sec = sections[sec_id]
+        off = 0
+        for i in range(count):
+            for name, n_rows, n_cols in (
+                ("wq", d, d), ("wk", kv_dim, d), ("wv", kv_dim, d), ("wo", d, d),
+                ("wg", f, d), ("wu", f, d), ("wd", d, f),
+            ):
+                w, off = unpack_t2(sec, off, n_rows, n_cols)
+                sd[f"{prefix}.{i}.{name}.weight"] = torch.from_numpy(w)
+
+    unpack_group(2, "prelude", int(n_prelude))
+    unpack_group(3, "core", int(n_core))
+    unpack_group(4, "coda", int(n_coda))
+
+    rms = np.frombuffer(sections[5], dtype="<f4")
+    c = 0
+    for prefix, count in (("prelude", int(n_prelude)), ("core", int(n_core)), ("coda", int(n_coda))):
+        for i in range(count):
+            sd[f"{prefix}.{i}.norm_attn.weight"] = torch.from_numpy(rms[c:c + d].copy()); c += d
+            sd[f"{prefix}.{i}.norm_ffn.weight"] = torch.from_numpy(rms[c:c + d].copy()); c += d
+    norm_loop_w = torch.from_numpy(rms[c:c + d].copy()); c += d
+    sd["norm_loop.weight"] = norm_loop_w
+    sd["norm_final.weight"] = torch.from_numpy(rms[c:c + d].copy()); c += d
+
+    if flags & (1 << 4):
+        for prefix, count in (("prelude", int(n_prelude)), ("core", int(n_core)), ("coda", int(n_coda))):
+            for i in range(count):
+                sd[f"{prefix}.{i}.q_norm.weight"] = torch.from_numpy(rms[c:c + hd].copy()); c += hd
+                sd[f"{prefix}.{i}.k_norm.weight"] = torch.from_numpy(rms[c:c + hd].copy()); c += hd
+    if flags & (1 << 5):
+        sd["norm_loops.0.weight"] = norm_loop_w.clone()
+        for lp in range(1, int(max_loops)):
+            sd[f"norm_loops.{lp}.weight"] = torch.from_numpy(rms[c:c + d].copy()); c += d
+    if flags & (1 << 6):
+        sd["loop_alpha"] = torch.from_numpy(rms[c:c + int(max_loops)].copy()); c += int(max_loops)
+
+    parsed_cfg = dict(
+        vocab_size=v, d_model=d, d_ff=f, n_heads=int(n_heads), n_kv_heads=int(n_kv_heads),
+        head_dim=hd, n_prelude=int(n_prelude), n_core=int(n_core), n_coda=int(n_coda),
+        default_loops=int(default_loops), max_loops=int(max_loops), context_window=int(context_window),
+        rope_theta=rope_theta, qk_norm=bool(flags & (1 << 4)),
+        untied_loop_norms=bool(flags & (1 << 5)), learned_loop_alpha=bool(flags & (1 << 6)),
+    )
+    return sd, parsed_cfg
+
+
+def upcycle_state_dict_depth(model: nn.Module, src_sd: dict) -> tuple[int, int, int, int]:
+    """Depth-stacks a smaller same-width state_dict into `model`, zero-initializing duplicated wo/wd."""
+    dst_sd = model.state_dict()
+    for check_key in ("embed.weight", "prelude.0.wq.weight", "prelude.0.wk.weight", "prelude.0.wg.weight"):
+        if check_key in src_sd and check_key in dst_sd and src_sd[check_key].shape != dst_sd[check_key].shape:
+            raise ValueError(
+                f"upcycle width mismatch on {check_key}: "
+                f"source {tuple(src_sd[check_key].shape)} != target {tuple(dst_sd[check_key].shape)}"
+            )
+    src_core_indices = sorted({
+        int(k.split(".")[1]) for k in src_sd.keys() if k.startswith("core.") and k.split(".")[1].isdigit()
+    })
+    src_n_core = len(src_core_indices)
+    dst_n_core = len(model.core)
+    copied, dup_zeroed = 0, 0
+    for k, v in dst_sd.items():
+        if not k.startswith("core.") and k in src_sd and src_sd[k].shape == v.shape:
+            dst_sd[k] = src_sd[k].to(v.dtype).clone()
+            copied += 1
+    seen_src = set()
+    if src_n_core > 0:
+        for dst_i in range(dst_n_core):
+            src_i = (dst_i * src_n_core) // dst_n_core
+            is_dup = src_i in seen_src
+            seen_src.add(src_i)
+            src_prefix = f"core.{src_i}."
+            dst_prefix = f"core.{dst_i}."
+            for k, v in dst_sd.items():
+                if k.startswith(dst_prefix):
+                    src_k = src_prefix + k[len(dst_prefix):]
+                    if src_k in src_sd and src_sd[src_k].shape == v.shape:
+                        t = src_sd[src_k].to(v.dtype).clone()
+                        if is_dup and (k.endswith(".wo.weight") or k.endswith(".wd.weight")):
+                            t.zero_()
+                            dup_zeroed += 1
+                        dst_sd[k] = t
+                        copied += 1
+    model.load_state_dict(dst_sd, strict=False)
+    return copied, src_n_core, dst_n_core, dup_zeroed
+
+
 @torch.no_grad()
 def eval_val_loss_fixed(model, val_batches: list, cfg: dict, device, amp_dtype, q8_embed: bool = False):
     """Token-weighted CE over a fixed holdout validation set."""
@@ -1772,7 +1918,9 @@ def main():
     ap.add_argument("--log-every", type=int, default=200)
     ap.add_argument("--val-every", type=int, default=500)
     ap.add_argument("--init-ckpt", default="")
+    ap.add_argument("--init-mei", default="", help="Bit-exact initialize weights directly from a MEI1 .mei cartridge")
     ap.add_argument("--upcycle-from", default="", help="Zero-retrain depth-stacking upcycler from a smaller same-width checkpoint")
+    ap.add_argument("--upcycle-from-mei", default="", help="Zero-retrain depth-stacking upcycler directly from a smaller same-width .mei cartridge")
     ap.add_argument("--save-ckpt", default="")
     ap.add_argument("--resume", default="")
     ap.add_argument("--ckpt-every", type=int, default=500)
@@ -1851,53 +1999,25 @@ def main():
     saved_cursor = None
     ckpt_path = Path(args.save_ckpt) if args.save_ckpt else None
     init_path = Path(args.init_ckpt) if args.init_ckpt else None
+    init_mei_path = Path(args.init_mei) if args.init_mei else None
     upcycle_path = Path(args.upcycle_from) if args.upcycle_from else None
+    upcycle_mei_path = Path(args.upcycle_from_mei) if args.upcycle_from_mei else None
     resume_path = Path(args.resume) if args.resume else None
-    if upcycle_path is not None and upcycle_path.exists() and (resume_path is None or not resume_path.exists()):
+    if upcycle_mei_path is not None and upcycle_mei_path.exists() and (resume_path is None or not resume_path.exists()):
+        print(f"Upcycling depth-stacked weights from MEI1 cartridge {upcycle_mei_path} ...", flush=True)
+        src_sd, src_cfg = load_mei1_state_dict(upcycle_mei_path)
+        copied, src_n_core, dst_n_core, dup_zeroed = upcycle_state_dict_depth(model, src_sd)
+        print(f"Upcycled {copied} tensors from MEI1 ({src_n_core} -> {dst_n_core} core blocks, {dup_zeroed} duplicated residual projections zero-initialized)", flush=True)
+    elif upcycle_path is not None and upcycle_path.exists() and (resume_path is None or not resume_path.exists()):
         print(f"Upcycling depth-stacked weights from {upcycle_path} ...", flush=True)
         src_obj = torch.load(upcycle_path, map_location=device)
         src_sd = src_obj["model"] if isinstance(src_obj, dict) and "model" in src_obj else src_obj
-        dst_sd = model.state_dict()
-        # Infer source core depth
-        src_core_indices = sorted({
-            int(k.split(".")[1]) for k in src_sd.keys() if k.startswith("core.") and k.split(".")[1].isdigit()
-        })
-        src_n_core = len(src_core_indices)
-        dst_n_core = len(model.core)
-        copied, dup_scaled = 0, 0
-        # Enforce exact width match (d_model, d_ff, n_heads, n_kv_heads) before depth-stacking
-        for check_key in ("embed.weight", "prelude.0.wq.weight", "prelude.0.wk.weight", "prelude.0.wg.weight"):
-            if check_key in src_sd and check_key in dst_sd and src_sd[check_key].shape != dst_sd[check_key].shape:
-                raise ValueError(
-                    f"--upcycle-from width mismatch on {check_key}: "
-                    f"source {tuple(src_sd[check_key].shape)} != target {tuple(dst_sd[check_key].shape)}"
-                )
-        # 1. Copy all non-core matching keys directly
-        for k, v in dst_sd.items():
-            if not k.startswith("core.") and k in src_sd and src_sd[k].shape == v.shape:
-                dst_sd[k] = src_sd[k].to(v.dtype).clone()
-                copied += 1
-        # 2. Map source core blocks evenly across deeper destination core; zero-init duplicated wo/wd for exact step-0 logit identity
-        seen_src = set()
-        if src_n_core > 0:
-            for dst_i in range(dst_n_core):
-                src_i = (dst_i * src_n_core) // dst_n_core
-                is_dup = src_i in seen_src
-                seen_src.add(src_i)
-                src_prefix = f"core.{src_i}."
-                dst_prefix = f"core.{dst_i}."
-                for k, v in dst_sd.items():
-                    if k.startswith(dst_prefix):
-                        src_k = src_prefix + k[len(dst_prefix):]
-                        if src_k in src_sd and src_sd[src_k].shape == v.shape:
-                            t = src_sd[src_k].to(v.dtype).clone()
-                            if is_dup and (k.endswith(".wo.weight") or k.endswith(".wd.weight")):
-                                t.zero_()
-                                dup_scaled += 1
-                            dst_sd[k] = t
-                            copied += 1
-        model.load_state_dict(dst_sd, strict=False)
-        print(f"Upcycled {copied} tensors ({src_n_core} -> {dst_n_core} core blocks, {dup_scaled} duplicated residual projections zero-initialized)", flush=True)
+        copied, src_n_core, dst_n_core, dup_zeroed = upcycle_state_dict_depth(model, src_sd)
+        print(f"Upcycled {copied} tensors ({src_n_core} -> {dst_n_core} core blocks, {dup_zeroed} duplicated residual projections zero-initialized)", flush=True)
+    elif init_mei_path is not None and init_mei_path.exists() and (resume_path is None or not resume_path.exists()):
+        print(f"Initializing weights from MEI1 cartridge {init_mei_path} (fresh optimizer & schedule) ...", flush=True)
+        src_sd, _ = load_mei1_state_dict(init_mei_path)
+        model.load_state_dict(src_sd, strict=False)
     elif init_path is not None and init_path.exists() and (resume_path is None or not resume_path.exists()):
         print(f"Initializing weights from {init_path} (fresh optimizer & schedule) ...", flush=True)
         state = torch.load(init_path, map_location=device)
