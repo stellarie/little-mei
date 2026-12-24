@@ -993,19 +993,19 @@ class StreamingPackedDataset:
             ("ember-log", "an append-only structured logger", "Rust"),
             ("prism-shader", "a WebGPU compute shader playground", "TypeScript"),
         ]
-        geo_facts = [
-            ("France", "Paris", "the Seine"),
-            ("Egypt", "Cairo", "the Nile"),
-            ("England", "London", "the Thames"),
-            ("Austria", "Vienna", "the Danube"),
-            ("Germany", "Berlin", "the Spree"),
-            ("Japan", "Tokyo", "the Sumida"),
-            ("Czechia", "Prague", "the Vltava"),
-            ("Portugal", "Lisbon", "the Tagus"),
-            ("Hungary", "Budapest", "the Danube"),
-            ("Poland", "Warsaw", "the Vistula"),
-            ("Ireland", "Dublin", "the Liffey"),
-            ("Spain", "Madrid", "the Manzanares"),
+        factual_qa = [
+            ("What is the difference between a process and a thread?", "A process has its own isolated memory space, while threads share memory within the same process and are lighter to switch."),
+            ("Why does ice float on liquid water?", "Ice floats because water expands when it freezes into a crystal lattice, making solid ice less dense than liquid water."),
+            ("What is the capital of France?", "The capital of France is Paris."),
+            ("What is the capital of Japan?", "The capital of Japan is Tokyo."),
+            ("What is the capital of Egypt?", "The capital of Egypt is Cairo."),
+            ("What river flows through London?", "The Thames flows through London."),
+            ("What river flows through Cairo?", "The Nile flows through Cairo."),
+            ("What is photosynthesis?", "Photosynthesis is the process by which plants convert sunlight, water, and carbon dioxide into glucose and oxygen."),
+            ("Why is the sky blue?", "Short blue wavelengths of sunlight scatter more strongly off air molecules in Earth's atmosphere (Rayleigh scattering)."),
+            ("What does HTTP status 404 mean?", "HTTP 404 Not Found means the server could not find the requested resource at that URL."),
+            ("What is the boiling point of water at sea level?", "Water boils at 100 degrees Celsius (212 degrees Fahrenheit) at standard sea-level pressure."),
+            ("What is the speed of light in a vacuum?", "The speed of light in a vacuum is approximately 299,792 kilometers per second."),
         ]
         cs_qa = [
             ("What is a hash map?", "A hash map is a data structure that maps keys to values using a hash function, providing O(1) average-time lookup, insertion, and deletion."),
@@ -1026,16 +1026,16 @@ class StreamingPackedDataset:
         for _ in range(n_convs):
             name = str(names[rng.integers(0, len(names))])
             proj, desc, lang = projects[int(rng.integers(0, len(projects)))]
-            country, capital, river = geo_facts[int(rng.integers(0, len(geo_facts)))]
+            fact_q, fact_a = factual_qa[int(rng.integers(0, len(factual_qa)))]
             cs_q, cs_a = cs_qa[int(rng.integers(0, len(cs_qa)))]
             tip_q, tip_a = tips_qa[int(rng.integers(0, len(tips_qa)))]
             turns = [
                 (f"Hi! I'm {name}, and I'm building {proj}, {desc} in {lang}.", f"Hi {name}! {proj} sounds like a great {lang} project. How can I help you with it today?"),
                 (cs_q, cs_a),
-                (f"Quick geography question: what is the capital of {country} and what river runs through it?", f"The capital of {country} is {capital}, and {river} flows through it."),
+                (fact_q, fact_a),
                 (tip_q, tip_a),
                 ("Wait, do you remember my name and what project I'm working on?", f"Yes! Your name is {name}, and you're working on {proj} ({desc}) in {lang}."),
-                ("Can you briefly summarize what we talked about, then say goodbye?", f"Sure, {name}! We introduced your {lang} project {proj}, reviewed {cs_q.lower().rstrip('?')}, noted that {capital} ({river}) is the capital of {country}, and shared a quick coding tip. Good luck with {proj}, and goodbye!"),
+                ("Can you briefly summarize what we talked about, then say goodbye?", f"Sure, {name}! We introduced your {lang} project {proj}, discussed {cs_q.lower().rstrip('?')}, answered a quick factual question, and shared a coding tip. Good luck with {proj}, and goodbye!"),
             ]
             convs.append(turns)
         return convs
@@ -1071,29 +1071,46 @@ class StreamingPackedDataset:
         for i in range(n_convs):
             name = str(names[int(rng.integers(0, len(names)))]).capitalize()
             proj, lang = everyday_projects[int(rng.integers(0, len(everyday_projects)))]
-            a2, b2 = int(rng.integers(11, 89)), int(rng.integers(4, 39))
+            a2, b2 = int(rng.integers(11, 100)), int(rng.integers(4, 99))
             expr2 = f"{a2} * {b2}"
             ans2 = a2 * b2
-            total3 = int(rng.integers(36, 120))
-            sold3 = int(rng.integers(6, 24))
-            per3 = int(rng.integers(3, 9))
-            rem3 = (total3 - sold3) // per3 * per3
-            total3 = rem3 + sold3
-            ans3 = rem3 // per3
+            per3 = int(rng.integers(2, 21))
+            ans3 = int(rng.integers(3, 25))
+            sold3 = int(rng.integers(6, 40))
+            total3 = ans3 * per3 + sold3
             item3 = ["muffins", "books", "apples", "cups", "tickets"][i % 5]
             q3 = f"A shop has {total3} {item3}, sells {sold3}, and packs the rest into boxes of {per3}. How many boxes?"
-            a4, x4, b4 = int(rng.integers(2, 11)), int(rng.integers(2, 20)), int(rng.integers(3, 25))
+            a4, x4, b4 = int(rng.integers(2, 15)), int(rng.integers(2, 30)), int(rng.integers(3, 40))
             c4 = a4 * x4 + b4
-            q4 = f"Solve {a4}x + {b4} = {c4} for x."
+            if i % 2 == 0:
+                q4 = f"Solve {a4}x + {b4} = {c4}"
+                call4 = f"solve: {a4}x + {b4} = {c4}"
+            else:
+                q4 = f"Solve {a4}x + {b4} = {c4} for x."
+                call4 = f"solve: {a4}x + {b4} = {c4}"
             q5, code5 = code_pairs[i % len(code_pairs)]
-            turns = [
-                (f"Hi! My name is {name} and I'm building {proj} in {lang}.", f"Hi {name}! Building {proj} in {lang} sounds awesome. How can I help?"),
-                (f"What is {expr2}?", f"<|call:math|>{expr2}<|end|><|result:math|>{ans2}<|end|>The result of {expr2} is {ans2}."),
-                (q3, f"<|call:math|>{q3}<|end|><|result:math|>{ans3}<|end|>There are {ans3} boxes."),
-                (q4, f"<|call:math|>{q4}<|end|><|result:math|>x = {x4}<|end|>Solving gives x = {x4}."),
-                (q5, f"<|call:code|>{q5}<|end|><|result:code|>{code5}<|end|>Here is the implementation:\n{code5}"),
-                ("What was my name and what project am I building?", f"Your name is {name}, and you're building {proj} in {lang}."),
-            ]
+            if i % 3 == 0:
+                div_k = int(rng.integers(2, 21))
+                carry_expr = f"$ans / {div_k}"
+                carry_val = round(ans2 / div_k, 4)
+                carry_str = str(int(carry_val)) if ans2 % div_k == 0 else f"{carry_val:g}"
+                turns = [
+                    (f"Hi! My name is {name} and I'm building {proj} in {lang}.", f"Hi {name}! Building {proj} in {lang} sounds awesome. How can I help?"),
+                    (f"What is {expr2}?", f"<|call:math|>{expr2}<|end|><|result:math|>{ans2}<|end|>The result of {expr2} is {ans2}."),
+                    (f"Now divide that result by {div_k}.", f"<|call:math|>{carry_expr}<|end|><|result:math|>{carry_str}<|end|>Dividing {ans2} by {div_k} gives {carry_str}."),
+                    (q4, f"<|call:math|>{call4}<|end|><|result:math|>x = {x4}<|end|>Solving gives x = {x4}."),
+                    (q5, f"<|call:code|>{q5}<|end|><|result:code|>{code5}<|end|>Here is the implementation:\n{code5}"),
+                    ("What was my name and what project am I building?", f"Your name is {name}, and you're building {proj} in {lang}."),
+                ]
+            else:
+                turns = [
+                    (f"Hi! My name is {name} and I'm building {proj} in {lang}.", f"Hi {name}! Building {proj} in {lang} sounds awesome. How can I help?"),
+                    (f"What is {expr2}?", f"<|call:math|>{expr2}<|end|><|result:math|>{ans2}<|end|>The result of {expr2} is {ans2}."),
+                    (q3, f"<|call:math|>{q3}<|end|><|result:math|>{ans3}<|end|>There are {ans3} boxes."),
+                    (q4, f"<|call:math|>{call4}<|end|><|result:math|>x = {x4}<|end|>Solving gives x = {x4}."),
+                    (q5, f"<|call:code|>{q5}<|end|><|result:code|>{code5}<|end|>Here is the implementation:\n{code5}"),
+                    ("What was my name and what project am I building?", f"Your name is {name}, and you're building {proj} in {lang}."),
+                ]
             convs.append(turns)
         return convs
 
@@ -1848,12 +1865,19 @@ def main():
         src_n_core = len(src_core_indices)
         dst_n_core = len(model.core)
         copied, dup_scaled = 0, 0
+        # Enforce exact width match (d_model, d_ff, n_heads, n_kv_heads) before depth-stacking
+        for check_key in ("embed.weight", "prelude.0.wq.weight", "prelude.0.wk.weight", "prelude.0.wg.weight"):
+            if check_key in src_sd and check_key in dst_sd and src_sd[check_key].shape != dst_sd[check_key].shape:
+                raise ValueError(
+                    f"--upcycle-from width mismatch on {check_key}: "
+                    f"source {tuple(src_sd[check_key].shape)} != target {tuple(dst_sd[check_key].shape)}"
+                )
         # 1. Copy all non-core matching keys directly
         for k, v in dst_sd.items():
             if not k.startswith("core.") and k in src_sd and src_sd[k].shape == v.shape:
                 dst_sd[k] = src_sd[k].to(v.dtype).clone()
                 copied += 1
-        # 2. Map source core blocks evenly across deeper destination core; scale duplicated wo/wd by 0.1
+        # 2. Map source core blocks evenly across deeper destination core; zero-init duplicated wo/wd for exact step-0 logit identity
         seen_src = set()
         if src_n_core > 0:
             for dst_i in range(dst_n_core):
@@ -1868,12 +1892,12 @@ def main():
                         if src_k in src_sd and src_sd[src_k].shape == v.shape:
                             t = src_sd[src_k].to(v.dtype).clone()
                             if is_dup and (k.endswith(".wo.weight") or k.endswith(".wd.weight")):
-                                t.mul_(0.1)
+                                t.zero_()
                                 dup_scaled += 1
                             dst_sd[k] = t
                             copied += 1
         model.load_state_dict(dst_sd, strict=False)
-        print(f"Upcycled {copied} tensors ({src_n_core} -> {dst_n_core} core blocks, {dup_scaled} duplicated residual projections scaled 0.1x)", flush=True)
+        print(f"Upcycled {copied} tensors ({src_n_core} -> {dst_n_core} core blocks, {dup_scaled} duplicated residual projections zero-initialized)", flush=True)
     elif init_path is not None and init_path.exists() and (resume_path is None or not resume_path.exists()):
         print(f"Initializing weights from {init_path} (fresh optimizer & schedule) ...", flush=True)
         state = torch.load(init_path, map_location=device)
@@ -1960,8 +1984,15 @@ def main():
             y_msk = masks[:, 1:]
             ce_w = torch.where(y_tgt == TOK_END, y_msk * 2.0, y_msk)
             if args.stage == "sft":
-                is_call = (y_tgt == TOK_CALL_MATH) | (y_tgt == TOK_CALL_CODE)
-                ce_w = torch.where(is_call, y_msk * 3.5, ce_w)
+                ce_w = torch.where(y_tgt == TOK_CALL_MATH, y_msk * 5.0, ce_w)
+                ce_w = torch.where(y_tgt == TOK_CALL_CODE, y_msk * 3.5, ce_w)
+                # Upweight ASCII digits (48..=57) inside `<|call:math|>...<|end|>` payloads by 3.0x
+                in_math = (
+                    (x_in == TOK_CALL_MATH).to(torch.int32).cumsum(dim=1)
+                    > (x_in == TOK_END).to(torch.int32).cumsum(dim=1)
+                )
+                is_digit = (y_tgt >= 48) & (y_tgt <= 57)
+                ce_w = torch.where(in_math & is_digit, y_msk * 3.0, ce_w)
 
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
                 logits, h = model(x_in, loops=cur_loops, return_hidden=True, q8_embed=use_q8_embed)

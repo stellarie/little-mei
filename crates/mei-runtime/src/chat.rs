@@ -626,7 +626,12 @@ impl ChatSession {
                         out_tokens.push(call_tok);
                         generated += 1;
 
-                        // Collect call payload until TOK_END (capped at 64 tokens or remaining max_tokens)
+                        // Collect call payload until TOK_END (capped at 64 tokens or remaining max_tokens).
+                        // Disable repetition penalty inside call payloads so repeated digits (e.g. 66, 18, 44) are never penalized.
+                        let payload_sampling = SamplingConfig {
+                            repetition_penalty: 1.0,
+                            ..self.sampling
+                        };
                         let mut payload_toks = Vec::new();
                         for _ in 0..64 {
                             if generated >= max_tokens {
@@ -636,7 +641,7 @@ impl ChatSession {
                             cur_tok = sample_token(
                                 rt.last_logits(),
                                 &out_tokens,
-                                &self.sampling,
+                                &payload_sampling,
                                 &mut self.rng_state,
                             );
                             generated += 1;
@@ -647,6 +652,9 @@ impl ChatSession {
                             payload_toks.push(cur_tok);
                             out_tokens.push(cur_tok);
                         }
+                        // Feed the call-closing TOK_END into KV cache before injecting `<|result:*|>`
+                        // so KV sees exact `<|call:*|>payload<|end|><|result:*|>ans<|end|>` alignment.
+                        rt.decode_step(&[TOK_END as u32], &mut next);
 
                         let payload_str = self.trie.decode_to_string(&payload_toks);
                         call_req = Some((call_tok, payload_str));
