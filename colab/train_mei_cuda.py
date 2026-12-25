@@ -1741,12 +1741,12 @@ class StreamingPackedDataset:
         return t, m
 
     def _init_pretrain_streams(self):
-        # 60% fineweb-edu + 15% finemath-4plus + 15% cosmopedia-v2 + 10% python-edu (fallback to fineweb-edu)
+        # 60% fineweb-edu + 15% finemath-4plus + 15% cosmopedia-v2 + 10% codeparrot-clean (fallback to fineweb-edu)
         specs = [
             ("HuggingFaceFW/fineweb-edu", "sample-10BT", 0.60),
             ("HuggingFaceTB/finemath", "finemath-4plus", 0.15),
             ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", 0.15),
-            ("HuggingFaceTB/smollm-corpus", "python-edu", 0.10),
+            ("codeparrot/codeparrot-clean", None, 0.10),
         ]
         self._pt_streams = []
         self._pt_weights = []
@@ -1755,12 +1755,18 @@ class StreamingPackedDataset:
         def _make_text_gen(ds_path, ds_name):
             while True:
                 ds = self._load_dataset(ds_path, name=ds_name, split="train", streaming=True)
+                empty_streak = 0
                 for idx, row in enumerate(ds):
                     if want_val != (idx % 20 == 0):
                         continue
                     text = (row.get("text") or row.get("content") or "").strip()
                     if len(text) >= 64:
+                        empty_streak = 0
                         yield text
+                    else:
+                        empty_streak += 1
+                        if empty_streak >= 200:
+                            raise RuntimeError(f"no text/content column in {ds_path}/{ds_name}")
 
         for ds_path, ds_name, w in specs:
             try:
