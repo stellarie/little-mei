@@ -1139,20 +1139,6 @@ class StreamingPackedDataset:
             ("ember-log", "an append-only structured logger", "Rust"),
             ("prism-shader", "a WebGPU compute shader playground", "TypeScript"),
         ]
-        factual_qa = [
-            ("What is the difference between a process and a thread?", "A process has its own isolated memory space, while threads share memory within the same process and are lighter to switch."),
-            ("Why does ice float on liquid water?", "Ice floats because water expands when it freezes into a crystal lattice, making solid ice less dense than liquid water."),
-            ("What is the capital of France?", "The capital of France is Paris."),
-            ("What is the capital of Japan?", "The capital of Japan is Tokyo."),
-            ("What is the capital of Egypt?", "The capital of Egypt is Cairo."),
-            ("What river flows through London?", "The Thames flows through London."),
-            ("What river flows through Cairo?", "The Nile flows through Cairo."),
-            ("What is photosynthesis?", "Photosynthesis is the process by which plants convert sunlight, water, and carbon dioxide into glucose and oxygen."),
-            ("Why is the sky blue?", "Short blue wavelengths of sunlight scatter more strongly off air molecules in Earth's atmosphere (Rayleigh scattering)."),
-            ("What does HTTP status 404 mean?", "HTTP 404 Not Found means the server could not find the requested resource at that URL."),
-            ("What is the boiling point of water at sea level?", "Water boils at 100 degrees Celsius (212 degrees Fahrenheit) at standard sea-level pressure."),
-            ("What is the speed of light in a vacuum?", "The speed of light in a vacuum is approximately 299,792 kilometers per second."),
-        ]
         cs_qa = [
             ("What is a hash map?", "A hash map is a data structure that maps keys to values using a hash function, providing O(1) average-time lookup, insertion, and deletion."),
             ("What is a binary search tree?", "A binary search tree is a node-based tree where each node's left subtree holds smaller keys and its right subtree holds larger keys, enabling O(log n) average search."),
@@ -1172,16 +1158,14 @@ class StreamingPackedDataset:
         for _ in range(n_convs):
             name = str(names[rng.integers(0, len(names))])
             proj, desc, lang = projects[int(rng.integers(0, len(projects)))]
-            fact_q, fact_a = factual_qa[int(rng.integers(0, len(factual_qa)))]
             cs_q, cs_a = cs_qa[int(rng.integers(0, len(cs_qa)))]
             tip_q, tip_a = tips_qa[int(rng.integers(0, len(tips_qa)))]
             turns = [
                 (f"Hi! I'm {name}, and I'm building {proj}, {desc} in {lang}.", f"Hi {name}! {proj} sounds like a great {lang} project. How can I help you with it today?"),
                 (cs_q, cs_a),
-                (fact_q, fact_a),
                 (tip_q, tip_a),
                 ("Wait, do you remember my name and what project I'm working on?", f"Yes! Your name is {name}, and you're working on {proj} ({desc}) in {lang}."),
-                ("Can you briefly summarize what we talked about, then say goodbye?", f"Sure, {name}! We introduced your {lang} project {proj}, discussed {cs_q.lower().rstrip('?')}, answered a quick factual question, and shared a coding tip. Good luck with {proj}, and goodbye!"),
+                ("Can you briefly summarize what we talked about, then say goodbye?", f"Sure, {name}! We introduced your {lang} project {proj}, discussed {cs_q.lower().rstrip('?')}, and shared a coding tip. Good luck with {proj}, and goodbye!"),
             ]
             convs.append(turns)
         return convs
@@ -1285,17 +1269,23 @@ class StreamingPackedDataset:
         for i in range(n_convs):
             if i % 2 == 0:
                 pack_w, item_w, cont_w = items[(i // 2) % len(items)]
-                packs = int(rng.integers(3, 10))
-                per_pack = int(rng.integers(8, 25))
-                total = packs * per_pack
-                conts = int(rng.integers(2, 9))
-                rem = ((total - 4) // conts) * conts
-                given = total - rem
-                per_cont = rem // conts
+                for _ in range(16):
+                    packs = int(rng.integers(3, 15))
+                    per_pack = int(rng.integers(8, 35))
+                    conts = int(rng.integers(2, 21))
+                    total = packs * per_pack
+                    max_q = (total - 2) // conts
+                    if max_q < 2:
+                        continue
+                    per_cont = int(rng.integers(2, max_q + 1))
+                    rem = per_cont * conts
+                    given = total - rem
+                    if given > 0 and len({packs, per_pack, given, conts}) == 4:
+                        break
                 turns = [
                     (f"I have {packs} {pack_w} of {per_pack} {item_w}.", f"Got it — you have {packs} {pack_w} of {per_pack} {item_w}."),
                     (f"I give {given} to my friend. How many are left?", f"<|call:math|>{packs} * {per_pack} - {given}<|end|><|result:math|>{rem}<|end|>You have {rem} {item_w} left."),
-                    (f"If I split those equally into {conts} {cont_w}, how many per {cont_w.rstrip('s')}?", f"<|call:math|>{rem} / {conts}<|end|><|result:math|>{per_cont}<|end|>There are {per_cont} {item_w} per {cont_w.rstrip('s')}."),
+                    (f"If I split those equally into {conts} {cont_w}, how many per {cont_w.rstrip('s')}?", f"<|call:math|>$ans / {conts}<|end|><|result:math|>{per_cont}<|end|>There are {per_cont} {item_w} per {cont_w.rstrip('s')}."),
                 ]
             else:
                 fname, drink, allergy, snack = friends[(i // 2) % len(friends)]
@@ -1750,19 +1740,57 @@ class StreamingPackedDataset:
         del self._st_msk_buf[:self.seq_len]
         return t, m
 
-    def _next_fineweb_seq(self):
-        while len(self._fw_tok_buf) < self.seq_len:
-            if self._fw_iter is None:
-                ds = self._load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
-                self._fw_iter = iter(ds)
+    def _init_pretrain_streams(self):
+        # 60% fineweb-edu + 15% finemath-4plus + 15% cosmopedia-v2 + 10% python-edu (fallback to fineweb-edu)
+        specs = [
+            ("HuggingFaceFW/fineweb-edu", "sample-10BT", 0.60),
+            ("HuggingFaceTB/finemath", "finemath-4plus", 0.15),
+            ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", 0.15),
+            ("HuggingFaceTB/smollm-corpus", "python-edu", 0.10),
+        ]
+        self._pt_streams = []
+        self._pt_weights = []
+        want_val = (self.split == "val")
+
+        def _make_text_gen(ds_path, ds_name):
+            while True:
+                ds = self._load_dataset(ds_path, name=ds_name, split="train", streaming=True)
+                for idx, row in enumerate(ds):
+                    if want_val != (idx % 20 == 0):
+                        continue
+                    text = (row.get("text") or row.get("content") or "").strip()
+                    if len(text) >= 64:
+                        yield text
+
+        for ds_path, ds_name, w in specs:
             try:
-                row = next(self._fw_iter)
-            except StopIteration:
-                self._fw_iter = None
-                continue
-            text = (row.get("text") or "").strip()
-            if len(text) < 64:
-                continue
+                gen = _make_text_gen(ds_path, ds_name)
+                first_txt = next(gen)
+                self._pt_streams.append((first_txt, gen))
+                self._pt_weights.append(w)
+                print(f"  [pretrain:{self.split}] streaming {ds_path}/{ds_name} (w={w:.2f})", flush=True)
+            except Exception as e:
+                print(f"  [pretrain:{self.split}] skipping {ds_path}/{ds_name} ({e}); falling back to fineweb-edu", flush=True)
+        if not self._pt_streams:
+            gen = _make_text_gen("HuggingFaceFW/fineweb-edu", "sample-10BT")
+            self._pt_streams.append((next(gen), gen))
+            self._pt_weights.append(1.0)
+        tot = sum(self._pt_weights)
+        self._pt_probs = np.array([w / tot for w in self._pt_weights], dtype=np.float64)
+        self._pt_rng = np.random.default_rng(20261231 + self.seed_offset)
+        self._pt_first_pending = [True] * len(self._pt_streams)
+
+    def _next_fineweb_seq(self):
+        if not hasattr(self, "_pt_streams"):
+            self._init_pretrain_streams()
+        while len(self._fw_tok_buf) < self.seq_len:
+            si = int(self._pt_rng.choice(len(self._pt_streams), p=self._pt_probs))
+            first_txt, gen = self._pt_streams[si]
+            if self._pt_first_pending[si]:
+                self._pt_first_pending[si] = False
+                text = first_txt
+            else:
+                text = next(gen)
             ids = self.trie.encode_str(text)
             self._fw_tok_buf.append(TOK_BOS)
             self._fw_msk_buf.append(0)
@@ -2107,10 +2135,12 @@ def main():
                 ce_w = torch.where(y_tgt == TOK_CALL_MATH, y_msk * 5.0, ce_w)
                 ce_w = torch.where(y_tgt == TOK_CALL_CODE, y_msk * 3.5, ce_w)
                 # Upweight ASCII digits (48..=57) inside `<|call:math|>...<|end|>` payloads by 3.0x
-                in_math = (
-                    (x_in == TOK_CALL_MATH).to(torch.int32).cumsum(dim=1)
-                    > (x_in == TOK_END).to(torch.int32).cumsum(dim=1)
-                )
+                # Use cummax last-seen index so prior turns' TOK_END never mask out later calls!
+                pos = torch.arange(x_in.size(1), device=x_in.device).unsqueeze(0)
+                neg_one = torch.full_like(pos, -1)
+                last_math = torch.where(x_in == TOK_CALL_MATH, pos, neg_one).cummax(dim=1).values
+                last_end = torch.where(x_in == TOK_END, pos, neg_one).cummax(dim=1).values
+                in_math = last_math > last_end
                 is_digit = (y_tgt >= 48) & (y_tgt <= 57)
                 ce_w = torch.where(in_math & is_digit, y_msk * 3.0, ce_w)
 
