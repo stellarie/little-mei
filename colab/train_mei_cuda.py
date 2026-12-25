@@ -1020,6 +1020,7 @@ class StreamingPackedDataset:
         replay_ratio: float = 0.25,
         split: str = "train",
         seed_offset: int = 0,
+        stream_skip: int = 0,
     ):
         try:
             from datasets import load_dataset
@@ -1033,6 +1034,7 @@ class StreamingPackedDataset:
         self.replay_ratio = replay_ratio
         self.split = split
         self.seed_offset = seed_offset
+        self.stream_skip = max(0, int(stream_skip))
         self._load_dataset = load_dataset
         self._fw_iter = None
         self._st_iter = None
@@ -1259,11 +1261,13 @@ class StreamingPackedDataset:
             ("Felix", "apple cider", "walnuts", "a walnut brownie"),
         ]
         items = [
+            ("packs", "pencils", "cases"),
             ("packs", "stickers", "albums"),
             ("boxes", "muffins", "trays"),
             ("crates", "apples", "baskets"),
             ("bags", "marbles", "jars"),
             ("stacks", "cards", "decks"),
+            ("bundles", "notebooks", "folders"),
         ]
         convs = []
         for i in range(n_convs):
@@ -1282,9 +1286,16 @@ class StreamingPackedDataset:
                     given = total - rem
                     if given > 0 and len({packs, per_pack, given, conts}) == 4:
                         break
+                sub_phrasings = [
+                    f"I give {given} to my friend. How many are left?",
+                    f"I gave away {given} {item_w}. How many are left?",
+                    f"I handed out {given} {item_w}. How many are left?",
+                    f"I gave {given} {item_w} away. How many are left?",
+                ]
+                sub_q = sub_phrasings[(i // 2) % 4]
                 turns = [
                     (f"I have {packs} {pack_w} of {per_pack} {item_w}.", f"Got it — you have {packs} {pack_w} of {per_pack} {item_w}."),
-                    (f"I give {given} to my friend. How many are left?", f"<|call:math|>{packs} * {per_pack} - {given}<|end|><|result:math|>{rem}<|end|>You have {rem} {item_w} left."),
+                    (sub_q, f"<|call:math|>{packs} * {per_pack} - {given}<|end|><|result:math|>{rem}<|end|>You have {rem} {item_w} left."),
                     (f"If I split those equally into {conts} {cont_w}, how many per {cont_w.rstrip('s')}?", f"<|call:math|>$ans / {conts}<|end|><|result:math|>{per_cont}<|end|>There are {per_cont} {item_w} per {cont_w.rstrip('s')}."),
                 ]
             else:
@@ -1423,11 +1434,23 @@ class StreamingPackedDataset:
                     q = f"Solve {a}x + {b} = {c} for x." if i % 8 == 2 else f"Solve {a}x + {b} = {c}"
                     self._local_convs.append([(q, f"solve: {a}x + {b} = {c}")])
             elif kind == 3:
-                total = int(rng.integers(20, 120))
-                sold = int(rng.integers(4, total - 4))
-                per_box = int(rng.integers(2, 10))
-                item = ["muffins", "apples", "cookies", "books", "pencils"][i % 5]
-                q = f"A shop has {total} {item}, sells {sold}, and packs the rest into boxes of {per_box}. How many boxes?"
+                per_box = int(rng.integers(2, 26))
+                q_ans = int(rng.integers(3, 25))
+                sold = int(rng.integers(4, 90))
+                total = min(500, q_ans * per_box + sold)
+                if total <= sold + per_box:
+                    total = sold + per_box * 3
+                place = ["farm", "warehouse", "bakery", "shop", "orchard"][i % 5]
+                v_make = ["harvests", "makes", "has", "bakes", "collects"][i % 5]
+                v_rem = ["sells", "ships", "gives away"][i % 3]
+                v_pack = ["packs", "stacks", "splits"][i % 3]
+                item = ["apples", "muffins", "cookies", "books", "pencils", "oranges", "jars"][i % 7]
+                cont = ["crates", "boxes", "baskets", "trays", "cartons"][i % 5]
+                cont_sg = cont[:-2] if cont.endswith("xes") else cont[:-1]
+                if i % 2 == 0:
+                    q = f"A {place} {v_make} {total} {item}, {v_rem} {sold}, and {v_pack} the rest into {per_box} equal {cont}. How many {item} per {cont_sg}?"
+                else:
+                    q = f"A {place} {v_make} {total} {item}, {v_rem} {sold}, and {v_pack} the rest into {cont} of {per_box}. How many {cont}?"
                 self._local_convs.append([(q, f"({total} - {sold}) / {per_box}")])
             elif kind == 4:
                 d1, d2 = int(rng.integers(40, 250)), int(rng.integers(40, 250))
@@ -1741,20 +1764,27 @@ class StreamingPackedDataset:
         return t, m
 
     def _init_pretrain_streams(self):
-        # 60% fineweb-edu + 15% finemath-4plus + 15% cosmopedia-v2 + 10% codeparrot-clean (fallback to fineweb-edu)
+        # 30% wikipedia + 30% fineweb-edu + 15% cosmopedia-v2 + 10% finemath-4plus + 10% codeparrot-clean + 5% wiki-def QA
         specs = [
-            ("HuggingFaceFW/fineweb-edu", "sample-10BT", 0.60),
-            ("HuggingFaceTB/finemath", "finemath-4plus", 0.15),
-            ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", 0.15),
-            ("codeparrot/codeparrot-clean", None, 0.10),
+            ("wikimedia/wikipedia", "20231101.en", 0.30, False),
+            ("HuggingFaceFW/fineweb-edu", "sample-10BT", 0.30, False),
+            ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", 0.15, False),
+            ("HuggingFaceTB/finemath", "finemath-4plus", 0.10, False),
+            ("codeparrot/codeparrot-clean", None, 0.10, False),
+            ("wikimedia/wikipedia", "20231101.en", 0.05, True),
         ]
         self._pt_streams = []
         self._pt_weights = []
         want_val = (self.split == "val")
 
-        def _make_text_gen(ds_path, ds_name):
+        def _make_text_gen(ds_path, ds_name, wiki_qa: bool):
             while True:
-                ds = self._load_dataset(ds_path, name=ds_name, split="train", streaming=True)
+                kwargs = dict(split="train", streaming=True)
+                if ds_name is not None:
+                    kwargs["name"] = ds_name
+                ds = self._load_dataset(ds_path, **kwargs)
+                if self.stream_skip > 0 and not want_val:
+                    ds = ds.skip(self.stream_skip)
                 empty_streak = 0
                 for idx, row in enumerate(ds):
                     if want_val != (idx % 20 == 0):
@@ -1762,23 +1792,30 @@ class StreamingPackedDataset:
                     text = (row.get("text") or row.get("content") or "").strip()
                     if len(text) >= 64:
                         empty_streak = 0
-                        yield text
+                        if wiki_qa:
+                            title = (row.get("title") or "").strip()
+                            lead = text.split("\n\n")[0].strip()[:240]
+                            if title and len(lead) >= 40:
+                                yield f"Question: What is {title}?\nAnswer: {lead}"
+                        else:
+                            yield text
                     else:
                         empty_streak += 1
                         if empty_streak >= 200:
                             raise RuntimeError(f"no text/content column in {ds_path}/{ds_name}")
 
-        for ds_path, ds_name, w in specs:
+        for ds_path, ds_name, w, wiki_qa in specs:
             try:
-                gen = _make_text_gen(ds_path, ds_name)
+                gen = _make_text_gen(ds_path, ds_name, wiki_qa)
                 first_txt = next(gen)
                 self._pt_streams.append((first_txt, gen))
                 self._pt_weights.append(w)
-                print(f"  [pretrain:{self.split}] streaming {ds_path}/{ds_name} (w={w:.2f})", flush=True)
+                tag = f"{ds_path}/{ds_name}" + (":qa" if wiki_qa else "")
+                print(f"  [pretrain:{self.split}] streaming {tag} (w={w:.2f}, skip={0 if want_val else self.stream_skip})", flush=True)
             except Exception as e:
-                print(f"  [pretrain:{self.split}] skipping {ds_path}/{ds_name} ({e}); falling back to fineweb-edu", flush=True)
+                print(f"  [pretrain:{self.split}] skipping {ds_path}/{ds_name} ({e}); falling back", flush=True)
         if not self._pt_streams:
-            gen = _make_text_gen("HuggingFaceFW/fineweb-edu", "sample-10BT")
+            gen = _make_text_gen("HuggingFaceFW/fineweb-edu", "sample-10BT", False)
             self._pt_streams.append((next(gen), gen))
             self._pt_weights.append(1.0)
         tot = sum(self._pt_weights)
@@ -1811,15 +1848,90 @@ class StreamingPackedDataset:
         del self._fw_msk_buf[:self.seq_len]
         return t, m
 
+    def _init_sft_factual_streams(self):
+        self._factual_iters = []
+        want_val = (self.split == "val")
+
+        # 1. google-research-datasets/nq_open (short direct factual QA)
+        try:
+            ds = self._load_dataset("google-research-datasets/nq_open", split="validation" if want_val else "train", streaming=True)
+            def _nq_gen(s):
+                while True:
+                    for row in s:
+                        q = (row.get("question") or "").strip()
+                        ans_list = row.get("answer") or []
+                        a = str(ans_list[0]).strip() if ans_list else ""
+                        if q and a and len(a) <= 120:
+                            q_fmt = q[0].upper() + q[1:] + ("?" if not q.endswith("?") else "")
+                            yield [(q_fmt, f"{a}.")]
+            g = _nq_gen(ds)
+            self._factual_iters.append((next(g), g))
+            print(f"  [sft-factual:{self.split}] streaming google-research-datasets/nq_open", flush=True)
+        except Exception as e:
+            print(f"  [sft-factual:{self.split}] skipping nq_open ({e})", flush=True)
+
+        # 2. HuggingFaceTB/smoltalk smol-magpie-ultra (short explanatory QA <= 240 chars)
+        try:
+            ds = self._load_dataset("HuggingFaceTB/smoltalk", name="smol-magpie-ultra", split="test" if want_val else "train", streaming=True)
+            def _magpie_gen(s):
+                for row in s:
+                    msgs = row.get("messages") or []
+                    if len(msgs) >= 2 and msgs[0].get("role") == "user" and msgs[1].get("role") == "assistant":
+                        u = (msgs[0].get("content") or "").strip()
+                        a = (msgs[1].get("content") or "").strip()
+                        if 8 <= len(u) <= 160 and 16 <= len(a) <= 240 and self._is_clean(a):
+                            yield [(u, a)]
+            g = _magpie_gen(ds)
+            self._factual_iters.append((next(g), g))
+            print(f"  [sft-factual:{self.split}] streaming smoltalk/smol-magpie-ultra", flush=True)
+        except Exception as e:
+            print(f"  [sft-factual:{self.split}] skipping smol-magpie-ultra ({e})", flush=True)
+
+        # 3. wikimedia/wikipedia lead-paragraph explanatory QA
+        try:
+            ds = self._load_dataset("wikimedia/wikipedia", name="20231101.en", split="train", streaming=True)
+            def _wiki_qa_gen(s):
+                for idx, row in enumerate(s):
+                    if want_val != (idx % 20 == 0):
+                        continue
+                    title = (row.get("title") or "").strip()
+                    text = (row.get("text") or "").strip()
+                    lead = text.split("\n\n")[0].strip()[:240]
+                    if title and 40 <= len(lead) <= 240:
+                        yield [(f"What is {title}?", lead)]
+            g = _wiki_qa_gen(ds)
+            self._factual_iters.append((next(g), g))
+            print(f"  [sft-factual:{self.split}] streaming wikimedia/wikipedia QA", flush=True)
+        except Exception as e:
+            print(f"  [sft-factual:{self.split}] skipping wikipedia QA ({e})", flush=True)
+
+        self._factual_first_pending = [True] * len(self._factual_iters)
+        self._factual_idx = 0
+
     def _next_smoltalk_seq(self):
+        if not hasattr(self, "_factual_iters"):
+            self._init_sft_factual_streams()
         while len(self._st_tok_buf) < self.seq_len:
             self._sft_mix_counter += 1
             if self._local_convs and (self._sft_mix_counter % 2 == 0):
                 turns = self._local_convs[self._local_idx % len(self._local_convs)]
                 self._local_idx += 1
+            elif self._factual_iters and (self._sft_mix_counter % 4 == 1):
+                fi = self._factual_idx % len(self._factual_iters)
+                self._factual_idx += 1
+                first_t, gen = self._factual_iters[fi]
+                if self._factual_first_pending[fi]:
+                    self._factual_first_pending[fi] = False
+                    turns = first_t
+                else:
+                    try:
+                        turns = next(gen)
+                    except StopIteration:
+                        continue
             else:
                 if self._st_iter is None:
-                    ds = self._load_dataset("HuggingFaceTB/smoltalk", name="everyday-conversations", split="train", streaming=True)
+                    st_split = "test" if self.split == "val" else "train"
+                    ds = self._load_dataset("HuggingFaceTB/smoltalk", name="everyday-conversations", split=st_split, streaming=True)
                     self._st_iter = iter(ds)
                 try:
                     row = next(self._st_iter)
@@ -1959,6 +2071,7 @@ def main():
     ap.add_argument("--resume", default="")
     ap.add_argument("--ckpt-every", type=int, default=500)
     ap.add_argument("--work-dir", default="./mei_work")
+    ap.add_argument("--stream-skip", type=int, default=0, help="Skip N documents on streaming pretrain datasets")
     ap.add_argument("--seed", type=int, default=20261221)
     args = ap.parse_args()
 
@@ -2070,7 +2183,7 @@ def main():
 
     if args.stage in ("pretrain", "sft", "math", "code", "logic"):
         print(f"Building disjoint streaming train/val datasets (stage={args.stage}, replay={args.replay_ratio}) and carving {args.val_batches} fixed holdout val batches...", flush=True)
-        train_ds = StreamingPackedDataset(args.seq_len, args.stage, trie, data_dir=data_dir, replay_ratio=args.replay_ratio, split="train", seed_offset=0)
+        train_ds = StreamingPackedDataset(args.seq_len, args.stage, trie, data_dir=data_dir, replay_ratio=args.replay_ratio, split="train", seed_offset=0, stream_skip=args.stream_skip)
         val_ds = StreamingPackedDataset(args.seq_len, args.stage, trie, data_dir=data_dir, replay_ratio=0.0, split="val", seed_offset=100003)
         fixed_val_batches = [val_ds.next_batch(args.batch_size, args.seq_len, force_primary=True) for _ in range(args.val_batches)]
     else:
