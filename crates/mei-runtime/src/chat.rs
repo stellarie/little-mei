@@ -772,8 +772,55 @@ pub fn run_specialist_cartridge(
 }
 
 /// Runs one turn on Vulkan GPU (`--vk`) via 1-submit-per-token `VkRuntime`.
+/// Runs a specialist cartridge on Vulkan (`VkRuntime`), then drops the `VkRuntime` and `MmapFile`
+/// before returning `(decoded_text, specialist_peak_vram_bytes)`.
+fn run_specialist_vk(
+    ctx: &little_vk::host::VkCtx,
+    vk_root: &Path,
+    path: &Path,
+    prompt: &str,
+    max_tokens: usize,
+) -> Result<(String, u64), String> {
+    let mmap = open_mmap(path).map_err(|e| format!("mmap specialist {}: {e}", path.display()))?;
+    let model = MeiModel::from_cartridge_bytes_unchecked(mmap.as_slice())?;
+    let trie = MeiCartridgeRef::parse_unchecked(mmap.as_slice())
+        .ok()
+        .and_then(|c| c.section(SectionId::Trie))
+        .and_then(|b| CompactTrie::from_bytes(b).ok())
+        .unwrap_or_else(CompactTrie::p0_default);
+    let loops = model.config.default_loops.max(1) as usize;
+    let mut rt = crate::vk::VkRuntime::new(ctx, vk_root, &model, 1, loops)?;
+    let spec_vram = rt.peak_vram_bytes();
+    drop(model);
+    drop(mmap);
+
+    let mut prompt_u16 = Vec::with_capacity(prompt.len() + 5);
+    prompt_u16.push(TOK_BOS);
+    prompt_u16.push(TOK_USER);
+    prompt_u16.extend_from_slice(&trie.encode_str(prompt));
+    prompt_u16.push(TOK_END);
+    prompt_u16.push(TOK_ASSISTANT);
+    let prompt_u32: Vec<u32> = prompt_u16.iter().map(|&t| t as u32).collect();
+
+    let mut cur = rt.prefill(&prompt_u32)? as u16;
+    let mut out = Vec::new();
+    let mut next = [0u32; 1];
+    for _ in 0..max_tokens {
+        if cur == TOK_END || cur == TOK_EOS {
+            break;
+        }
+        out.push(cur);
+        rt.decode_step(&[cur as u32], &mut next)?;
+        cur = next[0] as u16;
+    }
+    Ok((trie.decode_to_string(&out), spec_vram))
+}
+
 fn run_chat_vk_cli(
     chat_path: &Path,
+    math_path: Option<&Path>,
+    code_path: Option<&Path>,
+    logic_path: Option<&Path>,
     scripted_prompt: Option<&str>,
     max_tokens: usize,
     sampling: SamplingConfig,
@@ -802,7 +849,7 @@ fn run_chat_vk_cli(
     drop(mmap);
 
     let init_rss = self_rss();
-    let peak_vram = rt.peak_vram_bytes();
+    let mut peak_vram_total = rt.peak_vram_bytes();
     println!(
         "[chat-vk] loaded {} on \"{}\" (D={}, F={}, layers={}+{}+{}, loops={}, flags=0x{:x}, theta={}) | PeakVRAM={:.2} MiB | PeakRSS={:.2} MiB",
         chat_path.display(),
@@ -815,12 +862,15 @@ fn run_chat_vk_cli(
         loops,
         cfg.flags,
         cfg.rope_theta(),
-        peak_vram as f64 / (1024.0 * 1024.0),
+        peak_vram_total as f64 / (1024.0 * 1024.0),
         init_rss.peak_working_set_bytes as f64 / (1024.0 * 1024.0)
     );
 
+    let mut context = ContextManager::new(trie.clone());
     let mut rng_state = sampling.seed;
     let mut run_one = |user_input: &str| -> Result<(), String> {
+        context.auto_pin_from_user_turn(user_input);
+
         let is_first = rt.pos() == 0;
         let mut prompt_u16 = Vec::with_capacity(user_input.len() + 5);
         if is_first {
@@ -830,34 +880,174 @@ fn run_chat_vk_cli(
         prompt_u16.extend_from_slice(&trie.encode_str(user_input));
         prompt_u16.push(TOK_END);
         prompt_u16.push(TOK_ASSISTANT);
-        let prompt_u32: Vec<u32> = prompt_u16.iter().map(|&t| t as u32).collect();
+        let mut pending_prefill: Vec<u32> = prompt_u16.iter().map(|&t| t as u32).collect();
 
-        let t_p = Instant::now();
-        let _ = rt.prefill(&prompt_u32)?;
-        let prefill_ms = t_p.elapsed().as_secs_f64() * 1000.0;
-
-        let t_dec = Instant::now();
         let mut out_tokens: Vec<u16> = Vec::new();
-        let mut cur_tok = sample_token(rt.last_logits(), &out_tokens, &sampling, &mut rng_state);
-        let mut next = [0u32; 1];
+        let mut generated = 0usize;
+        let mut swaps = 0usize;
+        let mut prefill_ms = 0.0f64;
+        let mut decode_secs = 0.0f64;
         let mut gpu_us_sum = 0.0f64;
         let mut gpu_steps = 0usize;
+        let mut first_prefill = true;
+        let mut next = [0u32; 1];
 
-        while out_tokens.len() < max_tokens {
-            if cur_tok == TOK_END || cur_tok == TOK_EOS {
-                break;
+        loop {
+            let t_p = Instant::now();
+            let _ = rt.prefill(&pending_prefill)?;
+            if first_prefill {
+                prefill_ms = t_p.elapsed().as_secs_f64() * 1000.0;
+                first_prefill = false;
             }
-            out_tokens.push(cur_tok);
-            rt.decode_step(&[cur_tok as u32], &mut next)?;
-            gpu_us_sum += rt.last_gpu_us();
-            gpu_steps += 1;
-            cur_tok = sample_token(rt.last_logits(), &out_tokens, &sampling, &mut rng_state);
-        }
-        let decode_secs = t_dec.elapsed().as_secs_f64();
-        rt.decode_step(&[TOK_END as u32], &mut next)?;
 
-        let decode_tps = if !out_tokens.is_empty() {
-            out_tokens.len() as f64 / decode_secs.max(1e-6)
+            let t_dec = Instant::now();
+            let mut cur_tok = sample_token(rt.last_logits(), &out_tokens, &sampling, &mut rng_state);
+            let mut call_req: Option<(u16, String)> = None;
+
+            while generated < max_tokens {
+                if cur_tok == TOK_END || cur_tok == TOK_EOS {
+                    break;
+                }
+                if cur_tok == TOK_CALL_MATH
+                    || cur_tok == TOK_CALL_CODE
+                    || cur_tok == TOK_CALL_LOGIC
+                {
+                    let call_tok = cur_tok;
+                    out_tokens.push(call_tok);
+                    generated += 1;
+
+                    let payload_sampling = SamplingConfig {
+                        repetition_penalty: 1.0,
+                        ..sampling
+                    };
+                    let mut payload_toks = Vec::new();
+                    for _ in 0..64 {
+                        if generated >= max_tokens {
+                            break;
+                        }
+                        rt.decode_step(&[cur_tok as u32], &mut next)?;
+                        gpu_us_sum += rt.last_gpu_us();
+                        gpu_steps += 1;
+                        cur_tok = sample_token(
+                            rt.last_logits(),
+                            &out_tokens,
+                            &payload_sampling,
+                            &mut rng_state,
+                        );
+                        generated += 1;
+                        if cur_tok == TOK_END || cur_tok == TOK_EOS {
+                            out_tokens.push(cur_tok);
+                            break;
+                        }
+                        payload_toks.push(cur_tok);
+                        out_tokens.push(cur_tok);
+                    }
+                    rt.decode_step(&[TOK_END as u32], &mut next)?;
+                    let payload_str = trie.decode_to_string(&payload_toks);
+                    call_req = Some((call_tok, payload_str));
+                    break;
+                }
+
+                out_tokens.push(cur_tok);
+                generated += 1;
+                rt.decode_step(&[cur_tok as u32], &mut next)?;
+                gpu_us_sum += rt.last_gpu_us();
+                gpu_steps += 1;
+                cur_tok = sample_token(rt.last_logits(), &out_tokens, &sampling, &mut rng_state);
+            }
+            decode_secs += t_dec.elapsed().as_secs_f64();
+
+            if let Some((call_tok, payload_str)) = call_req {
+                let (res_tok, ans, spec_vram) = match call_tok {
+                    TOK_CALL_MATH => {
+                        if let Ok(exact) = evaluate_math_expr_with_context(&payload_str, &context) {
+                            if let Some(v) = parse_numeric_result(&exact) {
+                                context.record_math_result(v);
+                            }
+                            (TOK_RESULT_MATH, exact, 0u64)
+                        } else if let Some(mpath) = math_path {
+                            let (raw, sv) = run_specialist_vk(&ctx, &vk_root, mpath, &payload_str, 32)?;
+                            let cleaned = clean_specialist_math_output(&raw);
+                            if let Ok(exact) = evaluate_math_expr_with_context(&cleaned, &context) {
+                                if let Some(v) = parse_numeric_result(&exact) {
+                                    context.record_math_result(v);
+                                }
+                                (TOK_RESULT_MATH, exact, sv)
+                            } else if !cleaned.is_empty() {
+                                (TOK_RESULT_MATH, cleaned, sv)
+                            } else {
+                                (TOK_RESULT_MATH, raw, sv)
+                            }
+                        } else {
+                            match evaluate_math_expr_with_context(&payload_str, &context) {
+                                Ok(ans) => {
+                                    if let Some(v) = parse_numeric_result(&ans) {
+                                        context.record_math_result(v);
+                                    }
+                                    (TOK_RESULT_MATH, ans, 0u64)
+                                }
+                                Err(e) => (TOK_ERROR_MATH, e, 0u64),
+                            }
+                        }
+                    }
+                    TOK_CALL_CODE => {
+                        if let Some(cpath) = code_path {
+                            let (ans, sv) = run_specialist_vk(&ctx, &vk_root, cpath, &payload_str, 160)?;
+                            (TOK_RESULT_CODE, ans, sv)
+                        } else {
+                            (TOK_RESULT_CODE, "ok".to_string(), 0u64)
+                        }
+                    }
+                    TOK_CALL_LOGIC => {
+                        if let Ok(verdict) = evaluate_logic_prog(&payload_str) {
+                            (TOK_RESULT_LOGIC, verdict, 0u64)
+                        } else if let Some(lpath) = logic_path {
+                            let (raw, sv) = run_specialist_vk(&ctx, &vk_root, lpath, &payload_str, 128)?;
+                            match evaluate_logic_prog(&raw) {
+                                Ok(verdict) => (TOK_RESULT_LOGIC, verdict, sv),
+                                Err(e) => {
+                                    let trimmed = raw.trim();
+                                    if !trimmed.is_empty() {
+                                        (TOK_RESULT_LOGIC, trimmed.to_string(), sv)
+                                    } else {
+                                        (TOK_ERROR_LOGIC, e, sv)
+                                    }
+                                }
+                            }
+                        } else {
+                            match evaluate_logic_prog(&payload_str) {
+                                Ok(verdict) => (TOK_RESULT_LOGIC, verdict, 0u64),
+                                Err(e) => (TOK_ERROR_LOGIC, e, 0u64),
+                            }
+                        }
+                    }
+                    _ => (TOK_ERROR_MATH, "unsupported specialist".to_string(), 0u64),
+                };
+
+                peak_vram_total = peak_vram_total.max(rt.peak_vram_bytes() + spec_vram);
+                swaps += 1;
+
+                let mut inject_u16 = Vec::new();
+                inject_u16.push(res_tok);
+                inject_u16.extend_from_slice(&trie.encode_str(&ans));
+                inject_u16.push(TOK_END);
+                out_tokens.extend_from_slice(&inject_u16);
+
+                if res_tok == TOK_RESULT_CODE && ans != "ok" {
+                    let _ = rt.prefill(&inject_u16.iter().map(|&t| t as u32).collect::<Vec<_>>())?;
+                    break;
+                }
+
+                pending_prefill = inject_u16.iter().map(|&t| t as u32).collect();
+                continue;
+            }
+
+            rt.decode_step(&[TOK_END as u32], &mut next)?;
+            break;
+        }
+
+        let decode_tps = if generated > 0 {
+            generated as f64 / decode_secs.max(1e-6)
         } else {
             0.0
         };
@@ -869,13 +1059,14 @@ fn run_chat_vk_cli(
         let rss = self_rss();
         println!("assistant> {}", trie.decode_to_string(&out_tokens));
         println!(
-            "[chat-vk] tokens={} | prefill={:.1}ms | decode={:.1} tok/s ({:.2} ms/tok, gpu={:.2} ms/tok) | PeakVRAM={:.2} MiB | PeakRSS={:.2} MiB",
-            out_tokens.len(),
+            "[chat-vk] tokens={} | prefill={:.1}ms | decode={:.1} tok/s ({:.2} ms/tok, gpu={:.2} ms/tok) | swaps={} | PeakVRAM={:.2} MiB | PeakRSS={:.2} MiB",
+            generated,
             prefill_ms,
             decode_tps,
             if decode_tps > 0.0 { 1000.0 / decode_tps } else { 0.0 },
             avg_gpu_ms,
-            rt.peak_vram_bytes() as f64 / (1024.0 * 1024.0),
+            swaps,
+            peak_vram_total as f64 / (1024.0 * 1024.0),
             rss.peak_working_set_bytes as f64 / (1024.0 * 1024.0)
         );
         Ok(())
@@ -996,7 +1187,15 @@ pub fn run_chat_cli(args: &[String]) -> Result<(), String> {
 
     let chat_path = chat_path.ok_or("missing --chat <chat.mei>")?;
     if use_vk {
-        return run_chat_vk_cli(&chat_path, scripted_prompt.as_deref(), max_tokens, sampling);
+        return run_chat_vk_cli(
+            &chat_path,
+            math_path.as_deref(),
+            code_path.as_deref(),
+            logic_path.as_deref(),
+            scripted_prompt.as_deref(),
+            max_tokens,
+            sampling,
+        );
     }
     let mut session =
         ChatSession::with_sampling(chat_path.clone(), math_path, code_path, logic_path, sampling)?;
