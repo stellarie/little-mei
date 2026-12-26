@@ -492,7 +492,7 @@ impl ChatSession {
                     return Ok((TOK_RESULT_MATH, exact));
                 }
                 if let Some(mpath) = self.math_path.clone() {
-                    let raw = self.run_specialist_zero_overlap(&mpath, payload, 32)?;
+                    let raw = self.run_specialist_zero_overlap(&mpath, payload, 64)?;
                     let cleaned = clean_specialist_math_output(&raw);
                     if let Ok(exact) = evaluate_math_expr_with_context(&cleaned, &self.context) {
                         if let Some(v) = parse_numeric_result(&exact) {
@@ -626,14 +626,14 @@ impl ChatSession {
                         out_tokens.push(call_tok);
                         generated += 1;
 
-                        // Collect call payload until TOK_END (capped at 64 tokens or remaining max_tokens).
+                        // Collect call payload until TOK_END (capped at 128 tokens or remaining max_tokens).
                         // Disable repetition penalty inside call payloads so repeated digits (e.g. 66, 18, 44) are never penalized.
                         let payload_sampling = SamplingConfig {
                             repetition_penalty: 1.0,
                             ..self.sampling
                         };
                         let mut payload_toks = Vec::new();
-                        for _ in 0..64 {
+                        for _ in 0..128 {
                             if generated >= max_tokens {
                                 break;
                             }
@@ -750,7 +750,8 @@ pub fn run_specialist_cartridge(
     let loops = model.config.default_loops.max(1) as usize;
     let mut rt = CpuRuntime::new(&model, 1, loops);
 
-    let mut prompt_u16 = Vec::with_capacity(prompt.len() + 4);
+    let mut prompt_u16 = Vec::with_capacity(prompt.len() + 5);
+    prompt_u16.push(TOK_BOS);
     prompt_u16.push(TOK_USER);
     prompt_u16.extend_from_slice(&trie.encode_str(prompt));
     prompt_u16.push(TOK_END);
@@ -921,7 +922,7 @@ fn run_chat_vk_cli(
                         ..sampling
                     };
                     let mut payload_toks = Vec::new();
-                    for _ in 0..64 {
+                    for _ in 0..128 {
                         if generated >= max_tokens {
                             break;
                         }
@@ -966,7 +967,7 @@ fn run_chat_vk_cli(
                             }
                             (TOK_RESULT_MATH, exact, 0u64)
                         } else if let Some(mpath) = math_path {
-                            let (raw, sv) = run_specialist_vk(&ctx, &vk_root, mpath, &payload_str, 32)?;
+                            let (raw, sv) = run_specialist_vk(&ctx, &vk_root, mpath, &payload_str, 64)?;
                             let cleaned = clean_specialist_math_output(&raw);
                             if let Ok(exact) = evaluate_math_expr_with_context(&cleaned, &context) {
                                 if let Some(v) = parse_numeric_result(&exact) {
@@ -1024,7 +1025,7 @@ fn run_chat_vk_cli(
                     _ => (TOK_ERROR_MATH, "unsupported specialist".to_string(), 0u64),
                 };
 
-                peak_vram_total = peak_vram_total.max(rt.peak_vram_bytes() + spec_vram);
+                peak_vram_total = peak_vram_total.max(rt.peak_vram_bytes().max(spec_vram));
                 swaps += 1;
 
                 let mut inject_u16 = Vec::new();

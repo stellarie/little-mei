@@ -32,11 +32,21 @@ TOK_RESULT_ARCH = 267
 TOK_ERROR_MATH = 268
 TOK_ERROR_CODE = 269
 TOK_ERROR_ARCH = 270
+TOK_CALL_LOGIC = 275
+TOK_RESULT_LOGIC = 276
+TOK_ERROR_LOGIC = 277
 TOOL_OUTPUT_START_TOKENS = frozenset({
-    TOK_RESULT_MATH, TOK_RESULT_CODE, TOK_RESULT_ARCH,
-    TOK_ERROR_MATH, TOK_ERROR_CODE, TOK_ERROR_ARCH,
+    TOK_RESULT_MATH, TOK_RESULT_CODE, TOK_RESULT_ARCH, TOK_RESULT_LOGIC,
+    TOK_ERROR_MATH, TOK_ERROR_CODE, TOK_ERROR_ARCH, TOK_ERROR_LOGIC,
 })
 NO_TOKEN = 0xFFFF
+
+
+def fmt_num(v: float) -> str:
+    """Matches Rust `format_number` in crates/mei-runtime/src/chat.rs (up to 6 decimals)."""
+    if abs(v - round(v)) < 1e-9 and abs(v) < 1e15:
+        return str(int(round(v)))
+    return f"{v:.6f}".rstrip("0").rstrip(".")
 
 ALIGNMENT = 128
 MEI_FLAGS_LOOP_NORM = 1 << 0
@@ -85,7 +95,7 @@ CONTROL_TOKENS = [
     "<|result:math|>", "<|result:code|>", "<|result:arch|>",
     "<|error:math|>", "<|error:code|>", "<|error:arch|>",
     "<|mem|>", "<|sys|>", "<|think|>", "<|sep|>",
-    "<|rsv0|>", "<|rsv1|>", "<|rsv2|>", "<|rsv3|>", "<|rsv4|>",
+    "<|call:logic|>", "<|result:logic|>", "<|error:logic|>", "<|rsv3|>", "<|rsv4|>",
     "<|rsv5|>", "<|rsv6|>", "<|rsv7|>", "<|rsv8|>", "<|rsv9|>",
     "<|rsv10|>", "<|rsv11|>", "<|rsv12|>",
 ]
@@ -1108,91 +1118,139 @@ class StreamingPackedDataset:
         else:
             convs = [c for i, c in enumerate(convs) if i % 20 != 0]
             syn_n = 3000
-        convs.extend(self._build_synthetic_recall_convs(syn_n))
-        convs.extend(self._build_synthetic_tool_convs(syn_n))
-        convs.extend(self._build_synthetic_multiturn_chained_convs(min(syn_n, 2500)))
-        convs.extend(self._build_synthetic_cross_turn_inference_convs(min(syn_n, 2500)))
+        self._sft_buckets = {
+            "general": convs,
+            "memory": self._build_synthetic_recall_convs(syn_n),
+            "math": self._build_synthetic_tool_convs(syn_n)
+            + self._build_synthetic_multiturn_chained_convs(min(syn_n, 2500))
+            + self._build_synthetic_cross_turn_inference_convs(min(syn_n, 2500)),
+            "logic": self._build_synthetic_logic_routing_convs(min(syn_n, 2000)),
+            "code": self._build_synthetic_code_routing_convs(min(syn_n, 1000)),
+        }
         rng = np.random.default_rng(20261222 + self.seed_offset)
-        if convs:
-            order = rng.permutation(len(convs))
-            self._local_convs = [convs[i] for i in order]
-        print(f"  [sft-mix:{self.split}] loaded {len(self._local_convs)} clean Dolly+OpenAssistant+Recall+Tool+Chained+Inference conversations", flush=True)
+        for bk, items in self._sft_buckets.items():
+            if items:
+                order = rng.permutation(len(items))
+                self._sft_buckets[bk] = [items[i] for i in order]
+        self._sft_bucket_idx = {bk: 0 for bk in self._sft_buckets}
+        self._local_convs = [c for items in self._sft_buckets.values() for c in items]
+        print(
+            f"  [sft-mix:{self.split}] buckets: "
+            + ", ".join(f"{k}={len(v)}" for k, v in self._sft_buckets.items()),
+            flush=True,
+        )
 
     def _build_synthetic_recall_convs(self, n_convs: int = 2000):
         rng = np.random.default_rng(20261223 + self.seed_offset)
-        # Explicitly excludes Kenji, breeze, Go, Rome, Tiber, Italy, Python, Stella, little-mei
-        names = [
-            "Alice", "Bruno", "Chloe", "Devon", "Elena", "Felix", "Grace", "Hana",
-            "Ivan", "Juno", "Luna", "Marco", "Nadia", "Omar", "Priya", "Quinn",
-            "Rina", "Soren", "Tessa", "Uma", "Victor", "Wendy", "Xavier", "Yuki",
-            "Zara", "Liam", "Maya", "Noah", "Sora", "Kira", "Theo", "Mina",
-        ]
-        projects = [
-            ("kestrel-db", "a lightweight embedded key-value store", "Rust"),
-            ("photon-ui", "a fast desktop UI toolkit", "TypeScript"),
-            ("velox-sim", "a physics particle simulator", "C++"),
-            ("aurora-audio", "a low-latency synth engine", "Rust"),
-            ("nebula-pack", "a binary archive compressor", "C"),
-            ("solstice-lang", "a tiny bytecode scripting language", "Rust"),
-            ("quartz-sched", "a deterministic task scheduler", "Rust"),
-            ("lumen-ray", "a CPU path tracer", "C++"),
-            ("cinder-vm", "a register-based virtual machine", "C"),
-            ("drift-mesh", "a 3D triangle mesh decimation tool", "C++"),
-            ("ember-log", "an append-only structured logger", "Rust"),
-            ("prism-shader", "a WebGPU compute shader playground", "TypeScript"),
-        ]
+        # Disjoint train/val name & attribute pools — zero fixed project tuples, zero hardcoded leaks!
+        if self.split == "val":
+            names = ["Aoi", "Bram", "Cora", "Dante", "Esme", "Gemma", "Ines", "Leif", "Maren", "Orla", "Rhea", "Vance"]
+            cities = ["Oslo", "Zurich", "Kyoto", "Montreal", "Perth", "Ghent"]
+            hobbies = ["ceramics", "archery", "origami", "kayaking", "woodworking", "stargazing"]
+            pets = ["a calico cat", "a corgi", "a cockatiel", "a tortoise", "a greyhound"]
+            foods = ["ramen", "falafel", "bibimbap", "focaccia", "ceviche"]
+            langs = ["Rust", "Python", "C", "Go", "Zig", "TypeScript"]
+            proj_nouns = ["ledger", "indexer", "parser", "viewer", "planner", "linter"]
+            proj_adjs = ["compact", "local", "offline", "typed", "fast", "minimal"]
+        else:
+            names = [
+                "Alice", "Bruno", "Chloe", "Devon", "Elena", "Felix", "Grace", "Hana",
+                "Ivan", "Juno", "Luna", "Marco", "Nadia", "Omar", "Priya", "Quinn",
+                "Rina", "Soren", "Tessa", "Uma", "Victor", "Wendy", "Xavier", "Yuki",
+                "Zara", "Liam", "Maya", "Noah", "Sora", "Kira", "Theo", "Mina",
+                "Hannah", "Daniel", "Sofia", "Mateo", "Owen", "Nora", "Leo", "Aria",
+            ]
+            cities = ["Seattle", "Denver", "Boston", "Austin", "Portland", "Chicago", "Dublin", "Prague", "Vienna", "Osaka"]
+            hobbies = ["cycling", "baking", "chess", "sketching", "hiking", "gardening", "photography", "swimming"]
+            pets = ["a tabby cat", "a beagle", "a goldfish", "a rabbit", "a husky", "a parakeet"]
+            foods = ["udon", "tacos", "risotto", "dumplings", "pho", "gnocchi", "curries", "pancakes"]
+            langs = ["Rust", "Python", "C++", "TypeScript", "C", "Go", "Swift", "Java"]
+            proj_nouns = ["tracker", "scheduler", "logger", "compressor", "organizer", "monitor", "calculator", "converter"]
+            proj_adjs = ["lightweight", "simple", "portable", "command-line", "desktop", "embedded", "small", "modular"]
         cs_qa = [
-            ("What is a hash map?", "A hash map is a data structure that maps keys to values using a hash function, providing O(1) average-time lookup, insertion, and deletion."),
-            ("What is a binary search tree?", "A binary search tree is a node-based tree where each node's left subtree holds smaller keys and its right subtree holds larger keys, enabling O(log n) average search."),
-            ("What is a ring buffer?", "A ring buffer is a fixed-size circular queue that overwrites or blocks at wraparound, ideal for streaming data without heap allocations."),
-            ("What is memory mapping (mmap)?", "Memory mapping maps a file directly into a process's virtual address space so the OS pages data in on demand without extra copies."),
-            ("What is a mutex?", "A mutex is a synchronization primitive that ensures only one thread accesses a shared resource at a time to prevent data races."),
-            ("What is the difference between a stack and a queue?", "A stack is last-in, first-out (LIFO), while a queue is first-in, first-out (FIFO)."),
-        ]
-        tips_qa = [
-            ("Give me a short tip for learning Rust.", "Start by reading the compiler's borrow-checker errors carefully—they usually tell you the exact lifetime or ownership fix needed."),
-            ("Give me a short tip for writing faster Rust code.", "Avoid unnecessary heap allocations in hot loops by reusing buffers and passing slices (&[T]) instead of cloning Vecs."),
-            ("Give me a short tip for debugging C++.", "Compile with AddressSanitizer (-fsanitize=address,undefined) early to catch out-of-bounds accesses and use-after-free bugs immediately."),
-            ("Give me a short tip for writing clean TypeScript.", "Enable strict mode in tsconfig.json and prefer discriminated unions over optional fields for state machines."),
-            ("Give me a short tip for learning C.", "Always track buffer lengths explicitly, check every allocation and return code, and run under Valgrind or ASan."),
+            ("What is a hash map?", "A hash map maps keys to values via a hash function for O(1) average lookup."),
+            ("What is a ring buffer?", "A ring buffer is a fixed-size circular queue that reuses memory at wraparound."),
+            ("What is a mutex?", "A mutex ensures only one thread accesses a shared resource at a time."),
+            ("What is the difference between a stack and a queue?", "A stack is LIFO while a queue is FIFO."),
         ]
         convs = []
-        for _ in range(n_convs):
-            name = str(names[rng.integers(0, len(names))])
-            proj, desc, lang = projects[int(rng.integers(0, len(projects)))]
+        for i in range(n_convs):
+            name = str(names[int(rng.integers(0, len(names)))])
+            r = int(rng.integers(0, 100))
             cs_q, cs_a = cs_qa[int(rng.integers(0, len(cs_qa)))]
-            tip_q, tip_a = tips_qa[int(rng.integers(0, len(tips_qa)))]
-            turns = [
-                (f"Hi! I'm {name}, and I'm building {proj}, {desc} in {lang}.", f"Hi {name}! {proj} sounds like a great {lang} project. How can I help you with it today?"),
-                (cs_q, cs_a),
-                (tip_q, tip_a),
-                ("Wait, do you remember my name and what project I'm working on?", f"Yes! Your name is {name}, and you're working on {proj} ({desc}) in {lang}."),
-                ("Can you briefly summarize what we talked about, then say goodbye?", f"Sure, {name}! We introduced your {lang} project {proj}, discussed {cs_q.lower().rstrip('?')}, and shared a coding tip. Good luck with {proj}, and goodbye!"),
-            ]
+            if r < 20:
+                # 20% Name only
+                turns = [
+                    (f"Hi, my name is {name}.", f"Hi {name}! Nice to meet you. How can I help?"),
+                    (cs_q, cs_a),
+                    ("What is my name?", f"Your name is {name}."),
+                ]
+            elif r < 40:
+                # 20% Name + programming language preference (NO invented project!)
+                lang = str(langs[int(rng.integers(0, len(langs)))])
+                turns = [
+                    (f"Hi, I'm {name} and I prefer coding in {lang}.", f"Hi {name}! {lang} is a solid choice. What can I help with?"),
+                    (cs_q, cs_a),
+                    ("Do you remember my name and favorite language?", f"Yes, your name is {name} and you prefer {lang}."),
+                ]
+            elif r < 65:
+                # 25% Name + arbitrary personal attributes (city, hobby, pet, food)
+                city = str(cities[int(rng.integers(0, len(cities)))])
+                hobby = str(hobbies[int(rng.integers(0, len(hobbies)))])
+                pet = str(pets[int(rng.integers(0, len(pets)))])
+                food = str(foods[int(rng.integers(0, len(foods)))])
+                if i % 2 == 0:
+                    turns = [
+                        (f"I'm {name}, I live in {city}, and I enjoy {hobby}.", f"Nice to meet you, {name}! {city} and {hobby} sound great."),
+                        (cs_q, cs_a),
+                        ("Where do I live and what is my hobby?", f"You live in {city} and enjoy {hobby}."),
+                    ]
+                else:
+                    turns = [
+                        (f"My name is {name}. I have {pet} and my favorite food is {food}.", f"Hi {name}! That's awesome — {pet} and {food} are great."),
+                        (cs_q, cs_a),
+                        ("What pet do I have and what food do I like?", f"You have {pet} and your favorite food is {food}."),
+                    ]
+            elif r < 85:
+                # 20% Name + independently sampled project (NOT fixed tuples!)
+                adj = str(proj_adjs[int(rng.integers(0, len(proj_adjs)))])
+                noun = str(proj_nouns[int(rng.integers(0, len(proj_nouns)))])
+                lang = str(langs[int(rng.integers(0, len(langs)))])
+                proj_desc = f"a {adj} {noun}"
+                turns = [
+                    (f"Hi! I'm {name}, and I'm building {proj_desc} in {lang}.", f"Hi {name}! Building {proj_desc} in {lang} sounds useful. How can I help?"),
+                    (cs_q, cs_a),
+                    ("Wait, do you remember my name and what I'm building?", f"Yes, your name is {name} and you're building {proj_desc} in {lang}."),
+                ]
+            else:
+                # 15% Corrections & missing-attribute refusals
+                lang = str(langs[int(rng.integers(0, len(langs)))])
+                if i % 2 == 0:
+                    turns = [
+                        (f"Hi, I'm {name} and I mostly write {lang}.", f"Hi {name}! Good to know you write {lang}."),
+                        ("What project am I working on?", "You haven't mentioned a project yet."),
+                    ]
+                else:
+                    city1 = str(cities[int(rng.integers(0, len(cities)))])
+                    city2 = str(cities[int(rng.integers(0, len(cities)))])
+                    while city2 == city1:
+                        city2 = str(cities[int(rng.integers(0, len(cities)))])
+                    turns = [
+                        (f"I'm {name} and I live in {city1}.", f"Hi {name}! Got it, you live in {city1}."),
+                        (f"Actually, I just moved to {city2}.", f"Thanks for the update, {name} — I've noted that you now live in {city2}."),
+                        ("Where do I live now?", f"You live in {city2}."),
+                    ]
             convs.append(turns)
         return convs
 
     def _build_synthetic_multiturn_chained_convs(self, n_convs: int = 2500):
         rng = np.random.default_rng(20261227 + self.seed_offset)
-        names = [
-            "Hannah", "Daniel", "Sofia", "Mateo", "claire", "Owen", "Nora", "Leo",
-            "Aria", "Caleb", "Mila", "Ethan", "Ruby", "Sam", "Iris", "Jude",
-            "Eva", "Miles", "Zoe", "Theo", "Lina", "Hugo", "Tara", "Finn",
-        ]
-        everyday_projects = [
-            ("a bakery inventory app", "Rust"),
-            ("a weather dashboard", "TypeScript"),
-            ("a warehouse tracker", "C++"),
-            ("a recipe organizer", "Python"),
-            ("a budget planner", "Rust"),
-            ("a podcast player", "TypeScript"),
-            ("a habit tracker", "Swift"),
-            ("a garden watering scheduler", "C"),
-            ("a book lending tracker", "Rust"),
-            ("a music playlist tool", "Python"),
-            ("a transit arrival monitor", "Go"),
-            ("a photo tagging utility", "C++"),
-        ]
+        names = (
+            ["Aoi", "Bram", "Cora", "Dante", "Esme", "Leif", "Maren", "Orla"]
+            if self.split == "val"
+            else ["Hannah", "Daniel", "Sofia", "Mateo", "Owen", "Nora", "Leo", "Aria", "Caleb", "Mila", "Ethan", "Ruby", "Sam", "Iris", "Jude", "Eva"]
+        )
+        langs = ["Rust", "Python", "C++", "TypeScript", "C", "Go"]
         code_pairs = [
             ("Write a Python function count_vowels(s) to count vowels in a string.", "```python\ndef count_vowels(s: str) -> int:\n    return sum(1 for ch in s.lower() if ch in 'aeiou')\n```"),
             ("Write a Rust function find_max(nums: &[i32]) -> Option<i32> to find the maximum element.", "```rust\nfn find_max(nums: &[i32]) -> Option<i32> {\n    nums.iter().copied().max()\n}\n```"),
@@ -1201,64 +1259,113 @@ class StreamingPackedDataset:
         ]
         convs = []
         for i in range(n_convs):
-            name = str(names[int(rng.integers(0, len(names)))]).capitalize()
-            proj, lang = everyday_projects[int(rng.integers(0, len(everyday_projects)))]
+            name = str(names[int(rng.integers(0, len(names)))])
+            lang = str(langs[int(rng.integers(0, len(langs)))])
             a2, b2 = int(rng.integers(11, 100)), int(rng.integers(4, 99))
             expr2 = f"{a2} * {b2}"
             ans2 = a2 * b2
-            per3 = int(rng.integers(2, 21))
-            ans3 = int(rng.integers(3, 25))
-            sold3 = int(rng.integers(6, 40))
-            total3 = ans3 * per3 + sold3
-            item3 = ["muffins", "books", "apples", "cups", "tickets"][i % 5]
-            q3 = f"A shop has {total3} {item3}, sells {sold3}, and packs the rest into boxes of {per3}. How many boxes?"
+
+            # Compound $ans expressions matching Rust's 6-decimal fmt_num:
+            # 30% single-op, 25% sub/add then div, 20% mul then add/sub, 20% add/sub then mul, 5% 3-op
+            r = int(rng.integers(0, 100))
+            if r < 30:
+                op_k = int(rng.integers(0, 4))
+                if op_k == 0:
+                    k = int(rng.integers(2, 21))
+                    carry_q = f"Now divide that result by {k}."
+                    carry_expr = f"$ans / {k}"
+                    carry_val = ans2 / k
+                elif op_k == 1:
+                    k = int(rng.integers(5, 95))
+                    carry_q = f"Now subtract {k} from that result."
+                    carry_expr = f"$ans - {k}"
+                    carry_val = ans2 - k
+                elif op_k == 2:
+                    k = int(rng.integers(5, 95))
+                    carry_q = f"Now add {k} to that result."
+                    carry_expr = f"$ans + {k}"
+                    carry_val = ans2 + k
+                else:
+                    k = int(rng.integers(2, 12))
+                    carry_q = f"Now multiply that result by {k}."
+                    carry_expr = f"$ans * {k}"
+                    carry_val = ans2 * k
+            elif r < 55:
+                k1 = int(rng.integers(10, 150))
+                k2 = int(rng.integers(2, 21))
+                if r % 2 == 0:
+                    carry_q = f"Now subtract {k1} from that result and divide by {k2}."
+                    carry_expr = f"($ans - {k1}) / {k2}"
+                    carry_val = (ans2 - k1) / k2
+                else:
+                    carry_q = f"Now add {k1} to that result and divide by {k2}."
+                    carry_expr = f"($ans + {k1}) / {k2}"
+                    carry_val = (ans2 + k1) / k2
+            elif r < 75:
+                k1 = int(rng.integers(2, 9))
+                k2 = int(rng.integers(3, 50))
+                if r % 2 == 0:
+                    carry_q = f"Multiply that result by {k1} and add {k2}."
+                    carry_expr = f"$ans * {k1} + {k2}"
+                    carry_val = ans2 * k1 + k2
+                else:
+                    carry_q = f"Multiply that result by {k1} and subtract {k2}."
+                    carry_expr = f"$ans * {k1} - {k2}"
+                    carry_val = ans2 * k1 - k2
+            elif r < 95:
+                k1 = int(rng.integers(3, 40))
+                k2 = int(rng.integers(2, 12))
+                if r % 2 == 0:
+                    carry_q = f"Add {k1} to that result, then multiply by {k2}."
+                    carry_expr = f"($ans + {k1}) * {k2}"
+                    carry_val = (ans2 + k1) * k2
+                else:
+                    carry_q = f"Subtract {k1} from that result, then multiply by {k2}."
+                    carry_expr = f"($ans - {k1}) * {k2}"
+                    carry_val = (ans2 - k1) * k2
+            else:
+                k1 = int(rng.integers(2, 6))
+                k2 = int(rng.integers(4, 30))
+                k3 = int(rng.integers(2, 12))
+                carry_q = f"Double or scale that by {k1}, subtract {k2}, and divide by {k3}."
+                carry_expr = f"($ans * {k1} - {k2}) / {k3}"
+                carry_val = (ans2 * k1 - k2) / k3
+            carry_str = fmt_num(carry_val)
+
             a4, x4, b4 = int(rng.integers(2, 15)), int(rng.integers(2, 30)), int(rng.integers(3, 40))
             c4 = a4 * x4 + b4
-            if i % 2 == 0:
-                q4 = f"Solve {a4}x + {b4} = {c4}"
-                call4 = f"solve: {a4}x + {b4} = {c4}"
-            else:
-                q4 = f"Solve {a4}x + {b4} = {c4} for x."
-                call4 = f"solve: {a4}x + {b4} = {c4}"
+            q4 = f"Solve {a4}x + {b4} = {c4}" if i % 2 == 0 else f"Solve {a4}x + {b4} = {c4} for x."
+            call4 = f"solve: {a4}x + {b4} = {c4}"
             q5, code5 = code_pairs[i % len(code_pairs)]
-            if i % 3 == 0:
-                div_k = int(rng.integers(2, 21))
-                carry_expr = f"$ans / {div_k}"
-                carry_val = round(ans2 / div_k, 4)
-                carry_str = str(int(carry_val)) if ans2 % div_k == 0 else f"{carry_val:g}"
-                turns = [
-                    (f"Hi! My name is {name} and I'm building {proj} in {lang}.", f"Hi {name}! Building {proj} in {lang} sounds awesome. How can I help?"),
-                    (f"What is {expr2}?", f"<|call:math|>{expr2}<|end|><|result:math|>{ans2}<|end|>The result of {expr2} is {ans2}."),
-                    (f"Now divide that result by {div_k}.", f"<|call:math|>{carry_expr}<|end|><|result:math|>{carry_str}<|end|>Dividing {ans2} by {div_k} gives {carry_str}."),
-                    (q4, f"<|call:math|>{call4}<|end|><|result:math|>x = {x4}<|end|>Solving gives x = {x4}."),
-                    (q5, f"<|call:code|>{q5}<|end|><|result:code|>{code5}<|end|>Here is the implementation:\n{code5}"),
-                    ("What was my name and what project am I building?", f"Your name is {name}, and you're building {proj} in {lang}."),
-                ]
-            else:
-                turns = [
-                    (f"Hi! My name is {name} and I'm building {proj} in {lang}.", f"Hi {name}! Building {proj} in {lang} sounds awesome. How can I help?"),
-                    (f"What is {expr2}?", f"<|call:math|>{expr2}<|end|><|result:math|>{ans2}<|end|>The result of {expr2} is {ans2}."),
-                    (q3, f"<|call:math|>{q3}<|end|><|result:math|>{ans3}<|end|>There are {ans3} boxes."),
-                    (q4, f"<|call:math|>{call4}<|end|><|result:math|>x = {x4}<|end|>Solving gives x = {x4}."),
-                    (q5, f"<|call:code|>{q5}<|end|><|result:code|>{code5}<|end|>Here is the implementation:\n{code5}"),
-                    ("What was my name and what project am I building?", f"Your name is {name}, and you're building {proj} in {lang}."),
-                ]
+            turns = [
+                (f"Hi! My name is {name} and I like {lang}.", f"Hi {name}! {lang} is great. How can I help?"),
+                (f"What is {expr2}?", f"<|call:math|>{expr2}<|end|><|result:math|>{ans2}<|end|>The result of {expr2} is {ans2}."),
+                (carry_q, f"<|call:math|>{carry_expr}<|end|><|result:math|>{carry_str}<|end|>The result is {carry_str}."),
+                (q4, f"<|call:math|>{call4}<|end|><|result:math|>x = {x4}<|end|>Solving gives x = {x4}."),
+                (q5, f"<|call:code|>{q5}<|end|><|result:code|>{code5}<|end|>Here is the implementation:\n{code5}"),
+                ("What was my name and favorite language?", f"Your name is {name}, and you like {lang}."),
+            ]
             convs.append(turns)
         return convs
 
     def _build_synthetic_cross_turn_inference_convs(self, n_convs: int = 2500):
         rng = np.random.default_rng(20261228 + self.seed_offset)
-        friends = [
-            ("Yuki", "green tea", "peanuts", "a peanut butter cookie"),
-            ("Marco", "espresso", "shellfish", "shrimp pasta"),
-            ("Nadia", "chamomile tea", "dairy", "a cheese croissant"),
-            ("Devon", "iced coffee", "tree nuts", "an almond tart"),
-            ("Priya", "mango lassi", "gluten", "a wheat bagel"),
-            ("Soren", "hot chocolate", "strawberries", "a strawberry muffin"),
-            ("Tessa", "matcha latte", "sesame", "a sesame bun"),
-            ("Omar", "mint tea", "eggs", "an egg custard"),
-            ("Rina", "lemonade", "soy", "a soy milk latte"),
-            ("Felix", "apple cider", "walnuts", "a walnut brownie"),
+        # Independently sampled names, drinks, and allergen->snack pairs (no coupled tuples!)
+        fnames = (
+            ["Aoi", "Bram", "Cora", "Dante", "Esme", "Leif"]
+            if self.split == "val"
+            else ["Yuki", "Marco", "Nadia", "Devon", "Priya", "Soren", "Tessa", "Omar", "Rina", "Felix", "Kai", "Mina"]
+        )
+        drinks = ["green tea", "espresso", "chamomile tea", "iced coffee", "mango lassi", "hot chocolate", "matcha latte", "mint tea", "lemonade", "apple cider"]
+        allergen_snacks = [
+            ("peanuts", ["a peanut butter cookie", "peanut noodles", "a satay skewer"]),
+            ("shellfish", ["shrimp pasta", "crab cake", "lobster bisque", "shrimp dumplings"]),
+            ("dairy", ["a cheese croissant", "a butter scone", "a cream tart"]),
+            ("tree nuts", ["an almond tart", "a walnut brownie", "pistachio gelato"]),
+            ("wheat", ["a wheat bagel", "sourdough toast", "an udon bowl"]),
+            ("sesame", ["a sesame bun", "a tahini wrap", "a halva bar"]),
+            ("eggs", ["an egg custard", "a brioche bun", "a mayo sandwich"]),
+            ("soy", ["a soy milk latte", "tofu stirfry", "miso soup"]),
         ]
         items = [
             ("packs", "pencils", "cases"),
@@ -1272,7 +1379,7 @@ class StreamingPackedDataset:
         convs = []
         for i in range(n_convs):
             if i % 2 == 0:
-                pack_w, item_w, cont_w = items[(i // 2) % len(items)]
+                pack_w, item_w, cont_w = items[int(rng.integers(0, len(items)))]
                 for _ in range(16):
                     packs = int(rng.integers(3, 15))
                     per_pack = int(rng.integers(8, 35))
@@ -1292,20 +1399,90 @@ class StreamingPackedDataset:
                     f"I handed out {given} {item_w}. How many are left?",
                     f"I gave {given} {item_w} away. How many are left?",
                 ]
-                sub_q = sub_phrasings[(i // 2) % 4]
+                sub_q = sub_phrasings[int(rng.integers(0, 4))]
                 turns = [
                     (f"I have {packs} {pack_w} of {per_pack} {item_w}.", f"Got it — you have {packs} {pack_w} of {per_pack} {item_w}."),
                     (sub_q, f"<|call:math|>{packs} * {per_pack} - {given}<|end|><|result:math|>{rem}<|end|>You have {rem} {item_w} left."),
                     (f"If I split those equally into {conts} {cont_w}, how many per {cont_w.rstrip('s')}?", f"<|call:math|>$ans / {conts}<|end|><|result:math|>{per_cont}<|end|>There are {per_cont} {item_w} per {cont_w.rstrip('s')}."),
                 ]
             else:
-                fname, drink, allergy, snack = friends[(i // 2) % len(friends)]
+                fname = str(fnames[int(rng.integers(0, len(fnames)))])
+                drink = str(drinks[int(rng.integers(0, len(drinks)))])
+                allergy, snacks = allergen_snacks[int(rng.integers(0, len(allergen_snacks)))]
+                snack = str(snacks[int(rng.integers(0, len(snacks)))])
                 turns = [
                     (f"My friend {fname} loves {drink} and is allergic to {allergy}.", f"Good to know! I'll remember that {fname} loves {drink} and is allergic to {allergy}."),
                     ("We are going to a cafe. What drink should I order for them?", f"You should order {drink} for {fname}."),
                     (f"Should I get them {snack}?", f"No, {fname} is allergic to {allergy}, so avoid {snack}."),
                 ]
             convs.append(turns)
+        return convs
+
+    def _build_synthetic_logic_routing_convs(self, n_convs: int = 2000):
+        """50% positive <|call:logic|> routing + 50% hard negatives that must NOT call logic."""
+        rng = np.random.default_rng(20261232 + self.seed_offset)
+        people = (
+            ["Aoi", "Bram", "Cora", "Dante", "Leif", "Maren"]
+            if self.split == "val"
+            else ["Ren", "Sora", "Yuki", "Kai", "Hana", "Marco", "Nadia", "Priya", "Owen", "Tessa", "Liam", "Zara"]
+        )
+        entities = (
+            ["birch", "falcon", "quartz", "europa", "node_x", "cedar"]
+            if self.split == "val"
+            else ["Socrates", "Pingu", "Tweety", "Rex", "oak", "pine", "sparrow", "copper", "mars", "alpha", "server_a"]
+        )
+        hard_negatives = [
+            ("If my Linux server runs out of disk space, how do I find large files?", "Run `du -sh * | sort -h` or `find / -size +100M` to locate the largest directories and files."),
+            ("Suppose I want to learn Rust this weekend — where should I start?", "Start with The Rust Programming Language book (chapters 1–4) and practice ownership with small CLI exercises."),
+            ("If a Python function returns None unexpectedly, what usually causes it?", "A missing `return` statement or an early bare `return` along one of the branches."),
+            ("If it rains tomorrow, should I bring an umbrella?", "Yes, bringing an umbrella or a waterproof jacket is a sensible precaution."),
+            ("Suppose I have a slow SQL query; what should I check first?", "Run `EXPLAIN ANALYZE` to check for full table scans and missing indexes on filter/join columns."),
+            ("If I accidentally commit a file in git, how can I unstage it?", "Use `git reset HEAD~1` (keeping your working changes) or `git restore --staged <file>` before committing."),
+        ]
+        convs = []
+        for i in range(n_convs):
+            if i % 2 == 0:
+                # Positive <|call:logic|> routing (forward raw natural language, summarize VERDICT)
+                pat = (i // 2) % 4
+                if pat == 0:
+                    p = str(people[int(rng.integers(0, len(people)))])
+                    q = f"{p} is allergic to shellfish. The shrimp dumplings contain shrimp. Can {p} eat shrimp dumplings?"
+                    res = f"VERDICT=NO | PROOF: allergic({p.lower()}, shellfish), contains(shrimp_dumplings, shrimp)"
+                    ans = f"<|call:logic|>{q}<|end|><|result:logic|>{res}<|end|>No, {p} cannot eat shrimp dumplings because they contain shrimp (shellfish)."
+                elif pat == 1:
+                    e = str(entities[int(rng.integers(0, len(entities)))])
+                    q = f"All conifers are evergreen. {e} is a conifer. Is {e} evergreen?"
+                    res = f"VERDICT=YES | PROOF: conifer({e.lower()}) -> evergreen({e.lower()})"
+                    ans = f"<|call:logic|>{q}<|end|><|result:logic|>{res}<|end|>Yes, {e} is evergreen."
+                elif pat == 2:
+                    e = str(entities[int(rng.integers(0, len(entities)))])
+                    q = f"If something is a bird, it is feathered. {e} is not feathered. Is {e} a bird?"
+                    res = f"VERDICT=NO | PROOF: modus_tollens(!feathered({e.lower()}))"
+                    ans = f"<|call:logic|>{q}<|end|><|result:logic|>{res}<|end|>No, by Modus Tollens {e} is not a bird."
+                else:
+                    e = str(entities[int(rng.integers(0, len(entities)))])
+                    q = f"We only know {e} is tall. Can we conclude {e} is fast?"
+                    res = f"VERDICT=UNKNOWN | PROOF: open_world(fast({e.lower()}))"
+                    ans = f"<|call:logic|>{q}<|end|><|result:logic|>{res}<|end|>Unknown — there is not enough information to conclude whether {e} is fast."
+                convs.append([(q, ans)])
+            else:
+                # Hard negative: MUST NOT emit <|call:logic|>
+                hq, ha = hard_negatives[int(rng.integers(0, len(hard_negatives)))]
+                convs.append([(hq, ha)])
+        return convs
+
+    def _build_synthetic_code_routing_convs(self, n_convs: int = 1000):
+        rng = np.random.default_rng(20261233 + self.seed_offset)
+        pairs = [
+            ("Write a Python function reverse_string(s) to reverse a string.", "```python\ndef reverse_string(s: str) -> str:\n    return s[::-1]\n```"),
+            ("Write a Rust function is_even(n: i64) -> bool.", "```rust\nfn is_even(n: i64) -> bool {\n    n % 2 == 0\n}\n```"),
+            ("Write a C function max_int(int a, int b) to return the larger integer.", "```c\nint max_int(int a, int b) {\n    return a > b ? a : b;\n}\n```"),
+            ("Write a Python function sum_even(nums) to sum even numbers in a list.", "```python\ndef sum_even(nums: list[int]) -> int:\n    return sum(x for x in nums if x % 2 == 0)\n```"),
+        ]
+        convs = []
+        for _ in range(n_convs):
+            q, code = pairs[int(rng.integers(0, len(pairs)))]
+            convs.append([(q, f"<|call:code|>{q}<|end|><|result:code|>{code}<|end|>")])
         return convs
 
     def _build_synthetic_tool_convs(self, n_convs: int = 3000):
@@ -1411,108 +1588,237 @@ class StreamingPackedDataset:
 
     def _init_math_streams(self):
         rng = np.random.default_rng(20261225 + self.seed_offset)
-        # 20,000 diverse symbolic expression extraction problems (word problems + direct arith/algebra)
-        for i in range(20000):
-            kind = i % 7
-            if kind == 0:
-                a, b, c = int(rng.integers(10, 200)), int(rng.integers(2, 50)), int(rng.integers(1, 150))
-                op = "+" if i % 14 == 0 else "-"
-                q = f"Compute {a} * {b} {op} {c}." if i % 2 == 0 else f"What is {a} * {b} {op} {c}?"
-                self._local_convs.append([(q, f"{a} * {b} {op} {c}")])
-            elif kind == 1:
-                a, b, c = int(rng.integers(5, 90)), int(rng.integers(5, 90)), int(rng.integers(2, 25))
-                q = f"Compute ({a} + {b}) * {c}." if i % 2 == 0 else f"What is ({a} + {b}) * {c}?"
-                self._local_convs.append([(q, f"({a} + {b}) * {c}")])
-            elif kind == 2:
-                a, x, b = int(rng.integers(2, 15)), int(rng.integers(1, 40)), int(rng.integers(1, 50))
-                if i % 4 == 0:
+        is_val = (self.split == "val")
+        # Independent semantic role pools (zero i % 7 modulo collisions!)
+        actors = (
+            ["orchard", "warehouse", "workshop", "studio", "roastery"]
+            if is_val
+            else ["farm", "bakery", "shop", "factory", "market", "garden", "kitchen", "depot"]
+        )
+        items = (
+            ["pears", "loaves", "candles", "tiles", "folders", "bottles"]
+            if is_val
+            else ["apples", "muffins", "cookies", "books", "pencils", "oranges", "jars", "cupcakes", "stickers", "donuts"]
+        )
+        containers = (
+            ["cartons", "bins", "sacks", "packs"]
+            if is_val
+            else ["crates", "boxes", "baskets", "trays", "bags", "cases"]
+        )
+        v_make = ["harvests", "makes", "bakes", "produces", "collects", "prepares"]
+        v_rem = ["sells", "ships", "gives away", "delivers", "donates"]
+        v_pack = ["packs", "stacks", "splits", "divides", "sorts"]
+
+        def sg(w: str) -> str:
+            return w[:-2] if w.endswith("xes") else (w[:-1] if w.endswith("s") else w)
+
+        n_total = 1200 if is_val else 20000
+        gsm_convs = []
+        # 20% verified GSM8K expression extraction (graceful fallback to procedural if offline)
+        try:
+            ds = self._load_dataset("openai/gsm8k", name="main", split="test" if is_val else "train", streaming=True)
+            import re
+            for row in ds:
+                if len(gsm_convs) >= n_total // 5:
+                    break
+                q = (row.get("question") or "").strip()
+                ans_raw = (row.get("answer") or "").strip()
+                if "####" not in ans_raw:
+                    continue
+                target_str = ans_raw.split("####")[-1].strip().replace(",", "")
+                try:
+                    target_val = float(target_str)
+                except ValueError:
+                    continue
+                steps = re.findall(r"<<([^<>]+)>>", ans_raw)
+                if not steps or len(steps) > 4:
+                    continue
+                expr_map = {}
+                final_expr = None
+                ok = True
+                for st in steps:
+                    if "=" not in st:
+                        ok = False; break
+                    lhs, rhs = st.split("=", 1)
+                    lhs, rhs = lhs.strip(), rhs.strip().replace(",", "")
+                    if not re.fullmatch(r"[0-9+\-*/().\s]+", lhs):
+                        ok = False; break
+                    # Substitute previously computed intermediate values
+                    for prev_val, prev_expr in expr_map.items():
+                        lhs = re.sub(rf"(?<![0-9.]){re.escape(prev_val)}(?![0-9.])", f"({prev_expr})", lhs)
+                    expr_map[rhs] = lhs
+                    final_expr = lhs
+                if ok and final_expr and len(final_expr) <= 80:
+                    try:
+                        ev = float(eval(final_expr, {"__builtins__": {}}, {}))
+                        if abs(ev - target_val) < 1e-6:
+                            gsm_convs.append([(q, final_expr)])
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        self._local_convs.extend(gsm_convs)
+
+        rem_n = n_total - len(gsm_convs)
+        for _ in range(rem_n):
+            r = int(rng.integers(0, 100))
+            actor = str(actors[int(rng.integers(0, len(actors)))])
+            item = str(items[int(rng.integers(0, len(items)))])
+            cont = str(containers[int(rng.integers(0, len(containers)))])
+            vm = str(v_make[int(rng.integers(0, len(v_make)))])
+            vr = str(v_rem[int(rng.integers(0, len(v_rem)))])
+            vp = str(v_pack[int(rng.integers(0, len(v_pack)))])
+
+            if r < 35:
+                # 2-op procedural stories: a*b - c, (a - b) / c (up to 999), a*b + c, a/b + c
+                sub = int(rng.integers(0, 4))
+                if sub == 0:
+                    a, b = int(rng.integers(3, 25)), int(rng.integers(6, 40))
+                    c = int(rng.integers(2, max(3, a * b - 2)))
+                    q = f"A {actor} {vm} {a} {cont} of {b} {item} and {vr} {c} {item}. How many {item} remain?"
+                    expr = f"{a} * {b} - {c}"
+                elif sub == 1:
+                    c = int(rng.integers(2, 26))
+                    q_ans = int(rng.integers(3, 35))
+                    b = int(rng.integers(5, 180))
+                    a = min(999, q_ans * c + b)
+                    if a <= b + c:
+                        a = b + c * 4
+                    q = f"A {actor} {vm} {a} {item}, {vr} {b}, and {vp} the rest into {c} equal {cont}. How many {item} per {sg(cont)}?"
+                    expr = f"({a} - {b}) / {c}"
+                elif sub == 2:
+                    a, b, c = int(rng.integers(3, 20)), int(rng.integers(4, 30)), int(rng.integers(5, 120))
+                    q = f"A {actor} has {a} {cont} of {b} {item}, and receives {c} more {item}. How many {item} in total?"
+                    expr = f"{a} * {b} + {c}"
+                else:
+                    b = int(rng.integers(2, 16))
+                    q_ans = int(rng.integers(4, 40))
+                    a = b * q_ans
+                    c = int(rng.integers(3, 50))
+                    q = f"{a} {item} are divided equally among {b} {cont}, and {c} extra {item} are added to one {sg(cont)}. How many {item} are in that {sg(cont)}?"
+                    expr = f"{a} / {b} + {c}"
+            elif r < 65:
+                # 3-op procedural stories with exact divisibility: (a*b - c)/d, (a*b + c)/d, (a - b)/c + d
+                sub = int(rng.integers(0, 3))
+                if sub == 0:
+                    d = int(rng.integers(2, 21))
+                    a, b = int(rng.integers(4, 20)), int(rng.integers(6, 30))
+                    prod = a * b
+                    q_ans = int(rng.integers(2, max(3, (prod - 2) // d)))
+                    c = prod - q_ans * d
+                    if c <= 0:
+                        c = d
+                        a = (q_ans * d + c) // b + 1
+                    q = f"A {actor} {vm} {a} {cont} of {b} {item}, {vr} {c} {item}, and {vp} the rest equally into {d} groups. How many {item} per group?"
+                    expr = f"({a} * {b} - {c}) / {d}"
+                elif sub == 1:
+                    d = int(rng.integers(2, 16))
+                    a, b = int(rng.integers(3, 18)), int(rng.integers(4, 24))
+                    rem = (a * b) % d
+                    c = (d - rem) % d + d * int(rng.integers(1, 5))
+                    q = f"A {actor} has {a} {cont} of {b} {item}, adds {c} more, and splits all of them into {d} equal {cont}. How many {item} per {sg(cont)}?"
+                    expr = f"({a} * {b} + {c}) / {d}"
+                else:
+                    c = int(rng.integers(2, 20))
+                    q_ans = int(rng.integers(3, 25))
+                    b = int(rng.integers(5, 80))
+                    a = q_ans * c + b
+                    d = int(rng.integers(2, 30))
+                    q = f"From {a} {item}, {b} are removed and the rest are split into {c} equal {cont}. If {d} more {item} are placed in each {sg(cont)}, how many per {sg(cont)}?"
+                    expr = f"({a} - {b}) / {c} + {d}"
+            elif r < 85:
+                # Direct arithmetic & nested parens (including 3-digit operands)
+                sub = int(rng.integers(0, 3))
+                if sub == 0:
+                    a, b, c = int(rng.integers(10, 400)), int(rng.integers(2, 60)), int(rng.integers(1, 200))
+                    op = "+" if int(rng.integers(0, 2)) == 0 else "-"
+                    expr = f"{a} * {b} {op} {c}"
+                    q = f"Compute {expr}."
+                elif sub == 1:
+                    a, b, c = int(rng.integers(10, 250)), int(rng.integers(10, 250)), int(rng.integers(2, 30))
+                    expr = f"({a} + {b}) * {c}"
+                    q = f"What is {expr}?"
+                else:
+                    d1, d2 = int(rng.integers(40, 350)), int(rng.integers(40, 350))
+                    t1, t2 = int(rng.integers(1, 8)), int(rng.integers(1, 8))
+                    expr = f"({d1} + {d2}) / ({t1} + {t2})"
+                    q = f"A vehicle travels {d1} km in {t1} hours and {d2} km in {t2} hours. What is the average speed?"
+            else:
+                # Linear equation solve: ax +/- b = c
+                a, x, b = int(rng.integers(2, 18)), int(rng.integers(1, 45)), int(rng.integers(1, 60))
+                if int(rng.integers(0, 2)) == 0:
                     c = a * x - b
-                    q = f"Solve {a}x - {b} = {c} for x." if i % 8 == 0 else f"Solve {a}x - {b} = {c}"
-                    self._local_convs.append([(q, f"solve: {a}x - {b} = {c}")])
+                    expr = f"solve: {a}x - {b} = {c}"
+                    q = f"Solve {a}x - {b} = {c} for x."
                 else:
                     c = a * x + b
-                    q = f"Solve {a}x + {b} = {c} for x." if i % 8 == 2 else f"Solve {a}x + {b} = {c}"
-                    self._local_convs.append([(q, f"solve: {a}x + {b} = {c}")])
-            elif kind == 3:
-                per_box = int(rng.integers(2, 26))
-                q_ans = int(rng.integers(3, 25))
-                sold = int(rng.integers(4, 90))
-                total = min(500, q_ans * per_box + sold)
-                if total <= sold + per_box:
-                    total = sold + per_box * 3
-                place = ["farm", "warehouse", "bakery", "shop", "orchard"][i % 5]
-                v_make = ["harvests", "makes", "has", "bakes", "collects"][i % 5]
-                v_rem = ["sells", "ships", "gives away"][i % 3]
-                v_pack = ["packs", "stacks", "splits"][i % 3]
-                item = ["apples", "muffins", "cookies", "books", "pencils", "oranges", "jars"][i % 7]
-                cont = ["crates", "boxes", "baskets", "trays", "cartons"][i % 5]
-                cont_sg = cont[:-2] if cont.endswith("xes") else cont[:-1]
-                if i % 2 == 0:
-                    q = f"A {place} {v_make} {total} {item}, {v_rem} {sold}, and {v_pack} the rest into {per_box} equal {cont}. How many {item} per {cont_sg}?"
-                else:
-                    q = f"A {place} {v_make} {total} {item}, {v_rem} {sold}, and {v_pack} the rest into {cont} of {per_box}. How many {cont}?"
-                self._local_convs.append([(q, f"({total} - {sold}) / {per_box}")])
-            elif kind == 4:
-                d1, d2 = int(rng.integers(40, 250)), int(rng.integers(40, 250))
-                t1, t2 = int(rng.integers(1, 6)), int(rng.integers(1, 6))
-                q = f"A car travels {d1} km in {t1} hours and then {d2} km in {t2} hours. What is the average speed?"
-                self._local_convs.append([(q, f"({d1} + {d2}) / ({t1} + {t2})")])
-            elif kind == 5:
-                qty, price, extra = int(rng.integers(2, 21)), int(rng.integers(3, 80)), int(rng.integers(1, 25))
-                if i % 2 == 0:
-                    q = f"You buy {qty} items at ${price} each plus ${extra} shipping. What is the total cost?"
-                    self._local_convs.append([(q, f"{qty} * {price} + {extra}")])
-                else:
-                    q = f"You buy {qty} items at ${price} each with a ${extra} discount. What is the total cost?"
-                    self._local_convs.append([(q, f"{qty} * {price} - {extra}")])
-            else:
-                a, b, c = int(rng.integers(2, 15)), int(rng.integers(2, 15)), int(rng.integers(10, 100))
-                q = f"If {a} groups each have {b} students and {c} more join, how many students are there in total?"
-                self._local_convs.append([(q, f"{a} * {b} + {c}")])
-        print(f"  [math-symbolic] generated {len(self._local_convs)} symbolic expression problems", flush=True)
+                    expr = f"solve: {a}x + {b} = {c}"
+                    q = f"Solve {a}x + {b} = {c} for x."
+            self._local_convs.append([(q, expr)])
+        print(f"  [math-symbolic:{self.split}] generated {len(self._local_convs)} problems ({len(gsm_convs)} verified GSM8K + {rem_n} procedural)", flush=True)
 
     def _init_code_streams(self):
-        rng = np.random.default_rng(20261226)
-        templates = [
-            ("Write a Python function to check if a string is a palindrome.", "```python\ndef is_palindrome(s: str) -> bool:\n    return s == s[::-1]\n```"),
-            ("Write a Python function to sum all even numbers in a list.", "```python\ndef sum_even(nums: list[int]) -> int:\n    return sum(x for x in nums if x % 2 == 0)\n```"),
-            ("Write a Python function to reverse a string.", "```python\ndef reverse_string(s: str) -> str:\n    return s[::-1]\n```"),
-            ("Write a Python function to compute the factorial of n.", "```python\ndef factorial(n: int) -> int:\n    res = 1\n    for i in range(2, n + 1):\n        res *= i\n    return res\n```"),
-            ("Write a Python function to check if an integer is prime.", "```python\ndef is_prime(n: int) -> bool:\n    if n < 2:\n        return False\n    for i in range(2, int(n ** 0.5) + 1):\n        if n % i == 0:\n            return False\n    return True\n```"),
-            ("Write a Python function to compute the nth Fibonacci number.", "```python\ndef fibonacci(n: int) -> int:\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n```"),
-            ("Write a Python function for binary search on a sorted list.", "```python\ndef binary_search(arr: list[int], target: int) -> int:\n    lo, hi = 0, len(arr) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if arr[mid] == target:\n            return mid\n        if arr[mid] < target:\n            lo = mid + 1\n        else:\n            hi = mid - 1\n    return -1\n```"),
-            ("Write a Rust function to check if a string is a palindrome.", "```rust\nfn is_palindrome(s: &str) -> bool {\n    s.chars().eq(s.chars().rev())\n}\n```"),
-            ("Write a Rust function to sum all even numbers in a slice.", "```rust\nfn sum_even(nums: &[i64]) -> i64 {\n    nums.iter().copied().filter(|x| x % 2 == 0).sum()\n}\n```"),
-            ("Write a Rust function to find the maximum value in a slice of i32.", "```rust\nfn max_val(nums: &[i32]) -> Option<i32> {\n    nums.iter().copied().max()\n}\n```"),
-            ("Write a Rust function to reverse a string.", "```rust\nfn reverse_string(s: &str) -> String {\n    s.chars().rev().collect()\n}\n```"),
-            ("Write a Rust function to compute the factorial of n.", "```rust\nfn factorial(n: u64) -> u64 {\n    (1..=n).product()\n}\n```"),
-            ("Write a Rust function to check if an integer is prime.", "```rust\nfn is_prime(n: u64) -> bool {\n    if n < 2 { return false; }\n    let mut i = 2;\n    while i * i <= n {\n        if n % i == 0 { return false; }\n        i += 1;\n    }\n    true\n}\n```"),
-            ("Write a Rust function to compute the nth Fibonacci number.", "```rust\nfn fibonacci(n: u32) -> u64 {\n    let (mut a, mut b) = (0u64, 1u64);\n    for _ in 0..n {\n        let next = a + b;\n        a = b;\n        b = next;\n    }\n    a\n}\n```"),
-            ("Write a Rust function for binary search on a sorted slice.", "```rust\nfn binary_search(arr: &[i32], target: i32) -> Option<usize> {\n    let (mut lo, mut hi) = (0, arr.len());\n    while lo < hi {\n        let mid = lo + (hi - lo) / 2;\n        if arr[mid] == target { return Some(mid); }\n        if arr[mid] < target { lo = mid + 1; } else { hi = mid; }\n    }\n    None\n}\n```"),
-            ("Write a C function to compute the maximum of two ints.", "```c\nint max_int(int a, int b) {\n    return a > b ? a : b;\n}\n```"),
-            ("Write a C function to sum all even numbers in an int array.", "```c\nint sum_even(const int *arr, int n) {\n    int s = 0;\n    for (int i = 0; i < n; ++i) {\n        if (arr[i] % 2 == 0) s += arr[i];\n    }\n    return s;\n}\n```"),
-            ("Write a C function to compute the factorial of n.", "```c\nlong long factorial(int n) {\n    long long r = 1;\n    for (int i = 2; i <= n; ++i) r *= i;\n    return r;\n}\n```"),
-            ("Write a C function to check if an integer is prime.", "```c\nint is_prime(int n) {\n    if (n < 2) return 0;\n    for (int i = 2; i * i <= n; ++i) {\n        if (n % i == 0) return 0;\n    }\n    return 1;\n}\n```"),
-            ("Write a C function for binary search on a sorted int array.", "```c\nint binary_search(const int *arr, int n, int target) {\n    int lo = 0, hi = n - 1;\n    while (lo <= hi) {\n        int mid = lo + (hi - lo) / 2;\n        if (arr[mid] == target) return mid;\n        if (arr[mid] < target) lo = mid + 1;\n        else hi = mid - 1;\n    }\n    return -1;\n}\n```"),
-            ("Write a Python function count_vowels(s) to count vowels in a string.", "```python\ndef count_vowels(s: str) -> int:\n    return sum(1 for ch in s.lower() if ch in 'aeiou')\n```"),
-            ("Write a Python function count_words(s) to count words in a string.", "```python\ndef count_words(s: str) -> int:\n    return len(s.split())\n```"),
-            ("Write a Python function gcd(a, b) to compute the greatest common divisor.", "```python\ndef gcd(a: int, b: int) -> int:\n    while b:\n        a, b = b, a % b\n    return abs(a)\n```"),
-            ("Write a Python function celsius_to_fahrenheit(c) to convert Celsius to Fahrenheit.", "```python\ndef celsius_to_fahrenheit(c: float) -> float:\n    return c * 9.0 / 5.0 + 32.0\n```"),
-            ("Write a Python function is_sorted(arr) to check if a list is sorted in ascending order.", "```python\ndef is_sorted(arr: list[int]) -> bool:\n    return all(arr[i] <= arr[i + 1] for i in range(len(arr) - 1))\n```"),
-            ("Write a Python function merge_sorted(a, b) to merge two sorted lists.", "```python\ndef merge_sorted(a: list[int], b: list[int]) -> list[int]:\n    out, i, j = [], 0, 0\n    while i < len(a) and j < len(b):\n        if a[i] <= b[j]:\n            out.append(a[i]); i += 1\n        else:\n            out.append(b[j]); j += 1\n    return out + a[i:] + b[j:]\n```"),
-            ("Write a Rust function find_max(nums: &[i32]) -> Option<i32> to find the maximum element.", "```rust\nfn find_max(nums: &[i32]) -> Option<i32> {\n    nums.iter().copied().max()\n}\n```"),
-            ("Write a Rust function sum_array(nums: &[i32]) -> i32 to sum all elements in a slice.", "```rust\nfn sum_array(nums: &[i32]) -> i32 {\n    nums.iter().copied().sum()\n}\n```"),
-            ("Write a Rust function clamp(x: f64, lo: f64, hi: f64) -> f64.", "```rust\nfn clamp(x: f64, lo: f64, hi: f64) -> f64 {\n    x.max(lo).min(hi)\n}\n```"),
-            ("Write a Rust function dot_product(a: &[f64], b: &[f64]) -> f64.", "```rust\nfn dot_product(a: &[f64], b: &[f64]) -> f64 {\n    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()\n}\n```"),
-            ("Write a Rust function is_sorted(arr: &[i32]) -> bool.", "```rust\nfn is_sorted(arr: &[i32]) -> bool {\n    arr.windows(2).all(|w| w[0] <= w[1])\n}\n```"),
-            ("Write a C function sum_array(const int *arr, int n) to sum all elements.", "```c\nint sum_array(const int *arr, int n) {\n    int total = 0;\n    for (int i = 0; i < n; ++i) total += arr[i];\n    return total;\n}\n```"),
-            ("Write a C function gcd(int a, int b) to compute the greatest common divisor.", "```c\nint gcd(int a, int b) {\n    while (b != 0) {\n        int t = a % b;\n        a = b;\n        b = t;\n    }\n    return a < 0 ? -a : a;\n}\n```"),
-            ("Write a C function find_max(const int *arr, int n) to return the maximum element.", "```c\nint find_max(const int *arr, int n) {\n    int m = arr[0];\n    for (int i = 1; i < n; ++i) {\n        if (arr[i] > m) m = arr[i];\n    }\n    return m;\n}\n```"),
+        rng = np.random.default_rng(20261226 + self.seed_offset)
+        is_val = (self.split == "val")
+        # Parameterized leak-free task families partitioned cleanly between train and val
+        train_families = [
+            lambda r: (
+                f"Write a Python function {r.choice(['is_palindrome', 'check_pal', 'pal_check'])}({r.choice(['s', 'text', 'word'])}) to check if a string is a palindrome.",
+                lambda fn, p: f"```python\ndef {fn}({p}: str) -> bool:\n    return {p} == {p}[::-1]\n```",
+            ),
+            lambda r: (
+                f"Write a Python function {r.choice(['sum_even', 'even_total', 'add_evens'])}({r.choice(['nums', 'vals', 'arr'])}) to sum all even numbers in a list.",
+                lambda fn, p: f"```python\ndef {fn}({p}: list[int]) -> int:\n    return sum(x for x in {p} if x % 2 == 0)\n```",
+            ),
+            lambda r: (
+                f"Write a Python function {r.choice(['reverse_string', 'rev_str', 'flip_text'])}({r.choice(['s', 'text'])}) to reverse a string.",
+                lambda fn, p: f"```python\ndef {fn}({p}: str) -> str:\n    return {p}[::-1]\n```",
+            ),
+            lambda r: (
+                f"Write a Python function {r.choice(['is_prime', 'check_prime'])}({r.choice(['n', 'num'])}) to check if an integer is prime.",
+                lambda fn, p: f"```python\ndef {fn}({p}: int) -> bool:\n    if {p} < 2:\n        return False\n    for i in range(2, int({p} ** 0.5) + 1):\n        if {p} % i == 0:\n            return False\n    return True\n```",
+            ),
+            lambda r: (
+                f"Write a Rust function {r.choice(['find_max', 'max_elem', 'slice_max'])}({r.choice(['nums', 'arr'])}: &[i32]) -> Option<i32> to find the maximum element.",
+                lambda fn, p: f"```rust\nfn {fn}({p}: &[i32]) -> Option<i32> {{\n    {p}.iter().copied().max()\n}}\n```",
+            ),
+            lambda r: (
+                f"Write a Rust function {r.choice(['clamp', 'clamp_val', 'bound_f64'])}({r.choice(['x', 'v'])}: f64, lo: f64, hi: f64) -> f64.",
+                lambda fn, p: f"```rust\nfn {fn}({p}: f64, lo: f64, hi: f64) -> f64 {{\n    {p}.max(lo).min(hi)\n}}\n```",
+            ),
+            lambda r: (
+                f"Write a C function {r.choice(['sum_array', 'array_sum', 'total_ints'])}(const int *{r.choice(['arr', 'xs'])}, int n) to sum all elements.",
+                lambda fn, p: f"```c\nint {fn}(const int *{p}, int n) {{\n    int total = 0;\n    for (int i = 0; i < n; ++i) total += {p}[i];\n    return total;\n}}\n```",
+            ),
+            lambda r: (
+                f"Write a C function {r.choice(['gcd', 'calc_gcd'])}(int a, int b) to compute the greatest common divisor.",
+                lambda fn, _p: f"```c\nint {fn}(int a, int b) {{\n    while (b != 0) {{\n        int t = a % b;\n        a = b;\n        b = t;\n    }}\n    return a < 0 ? -a : a;\n}}\n```",
+            ),
         ]
-        for _ in range(5000):
-            q, a = templates[int(rng.integers(0, len(templates)))]
-            self._local_convs.append([(q, a)])
-        print(f"  [code-clean] generated {len(self._local_convs)} clean Python/Rust/C function examples", flush=True)
+        val_families = [
+            lambda r: (
+                f"Write a Python function {r.choice(['count_vowels', 'vowel_count'])}({r.choice(['s', 'text'])}) to count vowels in a string.",
+                lambda fn, p: f"```python\ndef {fn}({p}: str) -> int:\n    return sum(1 for ch in {p}.lower() if ch in 'aeiou')\n```",
+            ),
+            lambda r: (
+                f"Write a Rust function {r.choice(['is_even', 'check_even'])}({r.choice(['n', 'x'])}: i64) -> bool.",
+                lambda fn, p: f"```rust\nfn {fn}({p}: i64) -> bool {{\n    {p} % 2 == 0\n}}\n```",
+            ),
+            lambda r: (
+                f"Write a C function {r.choice(['max_int', 'larger_int'])}(int a, int b) to return the larger of two integers.",
+                lambda fn, _p: f"```c\nint {fn}(int a, int b) {{\n    return a > b ? a : b;\n}}\n```",
+            ),
+        ]
+        import re
+        fams = val_families if is_val else train_families
+        n_syn = 400 if is_val else 6000
+        for _ in range(n_syn):
+            q, builder = fams[int(rng.integers(0, len(fams)))](rng)
+            m = re.search(r"function\s+([a-zA-Z_][a-zA-Z0-9_]*)\((?:const\s+int\s+\*)?([a-zA-Z_][a-zA-Z0-9_]*)", q)
+            fn_name = m.group(1) if m else "solve"
+            p_name = m.group(2) if m else "x"
+            self._local_convs.append([(q, builder(fn_name, p_name))])
+        print(f"  [code-clean:{self.split}] generated {len(self._local_convs)} leak-free parameterized Python/Rust/C examples", flush=True)
         specs = [
             ("ise-uiuc/Magicoder-Evol-Instruct-110K", None, "train", "instruction", "response"),
             ("sahil2801/CodeAlpaca-20k", None, "train", "instruction", "output"),
@@ -1521,10 +1827,18 @@ class StreamingPackedDataset:
         for ds_name, cfg_name, split, qk, ak in specs:
             try:
                 ds = self._load_dataset(ds_name, name=cfg_name, split=split, streaming=True) if cfg_name else self._load_dataset(ds_name, split=split, streaming=True)
-                self._code_iters.append((ds_name, iter(ds), qk, ak))
-                print(f"  [code-stream] connected {ds_name}", flush=True)
+                def _part_iter(raw_ds, want_val, q_key, a_key):
+                    for idx, row in enumerate(raw_ds):
+                        if want_val != (idx % 20 == 0):
+                            continue
+                        ans = (row.get(a_key) or "").strip()
+                        if len(ans) > 600:
+                            continue
+                        yield row
+                self._code_iters.append((ds_name, _part_iter(ds, is_val, qk, ak), qk, ak))
+                print(f"  [code-stream:{self.split}] connected {ds_name} (disjoint partition)", flush=True)
             except Exception as e:
-                print(f"  [code-stream] skipped {ds_name}: {e}", flush=True)
+                print(f"  [code-stream:{self.split}] skipped {ds_name}: {e}", flush=True)
 
     def _init_logic_streams(self):
         rng = np.random.default_rng(20261230 + self.seed_offset)
@@ -1911,12 +2225,16 @@ class StreamingPackedDataset:
     def _next_smoltalk_seq(self):
         if not hasattr(self, "_factual_iters"):
             self._init_sft_factual_streams()
+        # Token-budgeted SFT mix: 25% general, 25% factual, 15% memory, 20% math, 10% logic, 5% code.
+        # Intact packing: never slice a `<|call:*|>...<|result:*|>...<|end|>` conversation across seq boundaries.
+        slot_order = (
+            ["general"] * 5 + ["factual"] * 5 + ["memory"] * 3 + ["math"] * 4 + ["logic"] * 2 + ["code"] * 1
+        )
         while len(self._st_tok_buf) < self.seq_len:
+            slot = slot_order[self._sft_mix_counter % len(slot_order)]
             self._sft_mix_counter += 1
-            if self._local_convs and (self._sft_mix_counter % 2 == 0):
-                turns = self._local_convs[self._local_idx % len(self._local_convs)]
-                self._local_idx += 1
-            elif self._factual_iters and (self._sft_mix_counter % 4 == 1):
+            turns = None
+            if slot == "factual" and self._factual_iters:
                 fi = self._factual_idx % len(self._factual_iters)
                 self._factual_idx += 1
                 first_t, gen = self._factual_iters[fi]
@@ -1928,6 +2246,11 @@ class StreamingPackedDataset:
                         turns = next(gen)
                     except StopIteration:
                         continue
+            elif hasattr(self, "_sft_buckets") and slot in self._sft_buckets and self._sft_buckets[slot]:
+                b_items = self._sft_buckets[slot]
+                bi = self._sft_bucket_idx[slot]
+                self._sft_bucket_idx[slot] = bi + 1
+                turns = b_items[bi % len(b_items)]
             else:
                 if self._st_iter is None:
                     st_split = "test" if self.split == "val" else "train"
@@ -1958,6 +2281,15 @@ class StreamingPackedDataset:
             t_ids, m_ids = encode_turns(self.trie, turns)
             if not t_ids:
                 continue
+            # If adding this conversation would cross `seq_len` and it contains a tool call,
+            # pad the remainder of the current sequence with TOK_PAD (mask=0) so the tool exchange stays intact.
+            if self._st_tok_buf and len(self._st_tok_buf) + len(t_ids) > self.seq_len and len(t_ids) <= self.seq_len:
+                pad_n = self.seq_len - len(self._st_tok_buf)
+                self._st_tok_buf.extend([TOK_PAD] * pad_n)
+                self._st_msk_buf.extend([0] * pad_n)
+                self._st_tok_buf.extend(t_ids)
+                self._st_msk_buf.extend(m_ids)
+                break
             self._st_tok_buf.extend(t_ids)
             self._st_msk_buf.extend(m_ids)
 
@@ -2252,16 +2584,26 @@ def main():
             ce_w = torch.where(y_tgt == TOK_END, y_msk * 2.0, y_msk)
             if args.stage == "sft":
                 ce_w = torch.where(y_tgt == TOK_CALL_MATH, y_msk * 5.0, ce_w)
+                ce_w = torch.where(y_tgt == TOK_CALL_LOGIC, y_msk * 4.0, ce_w)
                 ce_w = torch.where(y_tgt == TOK_CALL_CODE, y_msk * 3.5, ce_w)
-                # Upweight ASCII digits (48..=57) inside `<|call:math|>...<|end|>` payloads by 3.0x
+                # Upweight ASCII digits (48..=57) and operators/parens/$ (+,-,*,/,(,),$) inside `<|call:math|>...<|end|>` by 3.0x
                 # Use cummax last-seen index so prior turns' TOK_END never mask out later calls!
                 pos = torch.arange(x_in.size(1), device=x_in.device).unsqueeze(0)
                 neg_one = torch.full_like(pos, -1)
                 last_math = torch.where(x_in == TOK_CALL_MATH, pos, neg_one).cummax(dim=1).values
                 last_end = torch.where(x_in == TOK_END, pos, neg_one).cummax(dim=1).values
                 in_math = last_math > last_end
-                is_digit = (y_tgt >= 48) & (y_tgt <= 57)
-                ce_w = torch.where(in_math & is_digit, y_msk * 3.0, ce_w)
+                is_math_sym = (
+                    ((y_tgt >= 48) & (y_tgt <= 57))
+                    | (y_tgt == 36)  # '$'
+                    | (y_tgt == 40)  # '('
+                    | (y_tgt == 41)  # ')'
+                    | (y_tgt == 42)  # '*'
+                    | (y_tgt == 43)  # '+'
+                    | (y_tgt == 45)  # '-'
+                    | (y_tgt == 47)  # '/'
+                )
+                ce_w = torch.where(in_math & is_math_sym, y_msk * 3.0, ce_w)
 
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
                 logits, h = model(x_in, loops=cur_loops, return_hidden=True, q8_embed=use_q8_embed)
